@@ -17,6 +17,7 @@ import { AdminController, AdminRoles, AuditAction } from "./admin.decorators";
 import {
   BrandListQueryDto,
   CreateBrandDto,
+  CreatePickupAddressDto,
   LedgerExportQueryDto,
   LedgerQueryDto,
   UpdateBrandDto,
@@ -89,7 +90,25 @@ export class AdminBrandsController {
       webhookUrl: dto.webhookUrl,
       codFee: dto.codFee,
       status: dto.status,
+      checkoutConfig: dto.checkoutConfig,
     });
+  }
+
+  @Post(":id/pickup-addresses")
+  @AdminRoles("admin")
+  @AuditAction("brand.pickup_address.create")
+  addPickupAddress(@Param("id") id: string, @Body() dto: CreatePickupAddressDto) {
+    return this.brands.addPickupAddress(id, dto);
+  }
+
+  @Patch(":id/pickup-addresses/:addressId/default")
+  @AdminRoles("admin")
+  @AuditAction("brand.pickup_address.default")
+  setDefaultPickupAddress(
+    @Param("id") id: string,
+    @Param("addressId") addressId: string,
+  ) {
+    return this.brands.setDefaultPickupAddress(id, addressId);
   }
 
   @Post(":id/api-key/rotate")

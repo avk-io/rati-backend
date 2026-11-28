@@ -1,18 +1,26 @@
 import { Get, Param, Post, Query } from "@nestjs/common";
+import { WalletService } from "../wallet/wallet.service";
 import { WebhooksService } from "../webhooks/webhooks.service";
 import { AdminRootController, AdminRoles, AuditAction } from "./admin.decorators";
 import {
+  AnalyticsQueryDto,
   AuditLogQueryDto,
+  NdrListQueryDto,
   OrderListQueryDto,
+  ReturnListQueryDto,
+  ShipmentListQueryDto,
   WalletListQueryDto,
   WebhookDeliveryQueryDto,
 } from "./admin.dto";
+import { AdminAnalyticsService } from "./admin-analytics.service";
 import { AdminQueryService } from "./admin-query.service";
 
 @AdminRootController()
 export class AdminReadController {
   constructor(
     private readonly queries: AdminQueryService,
+    private readonly analytics: AdminAnalyticsService,
+    private readonly wallets: WalletService,
     private readonly webhooks: WebhooksService,
   ) {}
 
@@ -22,10 +30,22 @@ export class AdminReadController {
     return this.queries.overview();
   }
 
+  @Get("analytics")
+  @AdminRoles("admin", "finance")
+  getAnalytics(@Query() query: AnalyticsQueryDto) {
+    return this.analytics.getAnalytics(query);
+  }
+
   @Get("wallets")
   @AdminRoles("admin", "finance")
-  wallets(@Query() query: WalletListQueryDto) {
+  walletsList(@Query() query: WalletListQueryDto) {
     return this.queries.listWallets(query);
+  }
+
+  @Get("wallets/reconcile")
+  @AdminRoles("admin", "finance")
+  reconcileWallets() {
+    return this.wallets.reconcileAll();
   }
 
   @Get("orders")
@@ -38,6 +58,24 @@ export class AdminReadController {
   @AdminRoles("admin", "finance")
   order(@Param("id") id: string) {
     return this.queries.getOrder(id);
+  }
+
+  @Get("shipments")
+  @AdminRoles("admin", "finance")
+  shipments(@Query() query: ShipmentListQueryDto) {
+    return this.queries.listShipments(query);
+  }
+
+  @Get("ndr")
+  @AdminRoles("admin", "finance")
+  ndrCases(@Query() query: NdrListQueryDto) {
+    return this.queries.listNdrCases(query);
+  }
+
+  @Get("returns")
+  @AdminRoles("admin", "finance")
+  returnCases(@Query() query: ReturnListQueryDto) {
+    return this.queries.listReturnCases(query);
   }
 
   @Get("webhook-deliveries")

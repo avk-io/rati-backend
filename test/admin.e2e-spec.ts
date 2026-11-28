@@ -92,6 +92,9 @@ describe("Super admin (e2e)", () => {
     await app.init();
 
     prisma = app.get(PrismaService);
+    await prisma.adminLoginAttempt.deleteMany({
+      where: { ip: { in: ["127.0.0.1", "::ffff:127.0.0.1", "::1"] } },
+    });
     const sessions = app.get(AdminSessionService);
     const passwordHash = await sessions.hashPassword(PASSWORD);
 
@@ -498,5 +501,75 @@ describe("Super admin (e2e)", () => {
       .send({ email: lockAdmin.email, password: PASSWORD })
       .expect(401);
     expect(correct.body.message).toBe("Invalid email or password");
+  });
+
+  it("redacts secret fields not on the allowlist from AuditLog metadata", async () => {
+    const fakeSecret = "super-secret-api-key-12345";
+    const result = await adminAgent
+      .post("/admin/brands")
+      .set("X-Requested-With", "XMLHttpRequest")
+      .set("Idempotency-Key", crypto.randomUUID())
+      .send({ name: `Test Brand ${RUN}`, city: "Pune", state: "MH", pincode: "411001", foo: fakeSecret })
+      .expect(201);
+    expect(result.body.brand).toBeDefined();
+    expect(result.body.brand.name).toBe(`Test Brand ${RUN}`);
+
+    const auditResponse = await adminAgent.get("/admin/audit-logs?limit=1").expect(200);
+    const latestRow = auditResponse.body.data[0];
+    const metadata = latestRow.metadata as Record<string, unknown>;
+
+    const metadataString = JSON.stringify(metadata);
+    expect(metadataString).not.toContain(fakeSecret);
+
+    expect(metadata.method).toBeDefined();
+    expect(metadata.path).toBeDefined();
+    expect(metadata.adminId).toBeDefined();
+    expect(metadata.foo).toBeUndefined();
+  });
+
+  it("serves analytics, logistics lists, wallet reconciliation, checkout config, and pickup addresses", async () => {
+    const analytics = await adminAgent.get("/admin/analytics?windowDays=14").expect(200);
+    expect(analytics.body.windowDays).toBe(14);
+    expect(typeof analytics.body.summary.totalOrders).toBe("number");
+    expect(Array.isArray(analytics.body.dailySeries)).toBe(true);
+    expect(analytics.body.dailySeries).toHaveLength(14);
+    expect(analytics.body.funnel).toBeDefined();
+    expect(analytics.body.alerts).toBeDefined();
+
+    await adminAgent.get("/admin/shipments").expect(200);
+    await adminAgent.get("/admin/ndr").expect(200);
+    await adminAgent.get("/admin/returns").expect(200);
+
+    const reconcile = await financeAgent.get("/admin/wallets/reconcile").expect(200);
+    expect(typeof reconcile.body.checked).toBe("number");
+    expect(Array.isArray(reconcile.body.mismatches)).toBe(true);
+
+    const updatedBrand = await auth(adminAgent.patch(`/admin/brands/${mainBrand.id}`))
+      .send({
+        checkoutConfig: {
+          prepaidDiscountPct: 7.5,
+          freeShippingThreshold: 799,
+          codEnabled: true,
+          couponsEnabled: true,
+          addonsEnabled: true,
+          allowedOrigins: "https://shop.example.com",
+        },
+      })
+      .expect(200);
+    expect(updatedBrand.body.checkoutConfig.prepaidDiscountPct).toBe(7.5);
+    expect(updatedBrand.body.checkoutConfig.freeShippingThreshold).toBe(799);
+
+    const pickup = await auth(adminAgent.post(`/admin/brands/${mainBrand.id}/pickup-addresses`))
+      .send({
+        label: "Secondary Hub",
+        house: "Plot 22, Baner Road",
+        city: "Pune",
+        state: "Maharashtra",
+        pincode: "411045",
+        isDefault: true,
+      })
+      .expect(201);
+    expect(pickup.body.label).toBe("Secondary Hub");
+    expect(pickup.body.isDefault).toBe(true);
   });
 });

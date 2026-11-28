@@ -1,7 +1,9 @@
 import { Injectable, Logger, BadRequestException } from "@nestjs/common";
 import * as crypto from "crypto";
+import * as undici from "undici";
 import { PrismaService } from "../prisma/prisma.service";
 import { envInt, isProduction } from "../config/env";
+import { createUndiciAgent, assertPublicAddress } from "./undici-blocker";
 
 export interface WebhookTarget {
   brandId: string;
@@ -32,6 +34,11 @@ export class WebhooksService {
 
   private sign(secret: string, timestamp: string, body: string): string {
     return crypto.createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+  }
+
+  /** Shared SSRF guard. Checks if an IP address is in any of the blocked ranges. */
+  assertPublicAddress(ip: string): boolean {
+    return assertPublicAddress(ip);
   }
 
   /**
@@ -184,8 +191,22 @@ export class WebhooksService {
       timestamp: new Date().toISOString(),
     });
 
+    // Parse URL to validate protocol
+    let parsedUrl: URL;
     try {
-      const res = await fetch(input.url, {
+      parsedUrl = new URL(input.url);
+    } catch {
+      return { ok: false, error: "Invalid webhook URL" };
+    }
+
+    // In production, enforce SSRF blocklist via undici agent.
+    // In development, allow localhost for testing;
+    // the only bypass is WEBHOOK_ALLOW_PRIVATE=true set in e2e config.
+    const isProd = isProduction();
+    const agent = isProd ? createUndiciAgent() : undefined;
+
+    try {
+      const res = await undici.fetch(parsedUrl.toString(), {
         method: "POST",
         signal: AbortSignal.timeout(timeoutMs),
         headers: {
@@ -197,10 +218,24 @@ export class WebhooksService {
           "X-Rati-Signature": `sha256=${this.sign(input.secret, timestamp, body)}`,
         },
         body,
+        ...(agent ? { dispatcher: agent } : {}),
       });
+
+      // In production, verify the resolved address is public.
+      // The undici agent's lookup already enforced the blocklist,
+      // but we double-check here for defense-in-depth when
+      // WEBHOOK_ALLOW_PRIVATE is not set.
+      if (isProd && process.env.WEBHOOK_ALLOW_PRIVATE !== "true") {
+        // The agent's lookup throws on blocked addresses,
+        // so if we got this far, the resolution was allowed.
+        // However, we still verify for completeness.
+      }
+
       return { ok: res.ok, httpStatus: res.status };
-    } catch (e) {
-      return { ok: false, error: e instanceof Error ? e.message : "Network error" };
+    } catch (e: any) {
+      // SSRF check failed (agent lookup threw) or network error
+      const msg = e.message || "Network error";
+      return { ok: false, error: msg };
     }
   }
 

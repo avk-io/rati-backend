@@ -5,7 +5,10 @@ import type {
   BrandListQueryDto,
   LedgerExportQueryDto,
   LedgerQueryDto,
+  NdrListQueryDto,
   OrderListQueryDto,
+  ReturnListQueryDto,
+  ShipmentListQueryDto,
   WalletListQueryDto,
   WebhookDeliveryQueryDto,
 } from "./admin.dto";
@@ -18,8 +21,7 @@ function dayStart(value: string): Date {
 /** A date-only `to` filter includes the whole day. */
 function dayEnd(value: string): Date {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    const end = new Date(`${value}T23:59:59.999Z`);
-    return end;
+    return new Date(`${value}T23:59:59.999Z`);
   }
   return new Date(value);
 }
@@ -27,8 +29,14 @@ function dayEnd(value: string): Date {
 export function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? "" : String(value);
   // Spreadsheet formula injection guard.
+  // If the cell starts with =, +, -, @, prepend apostrophe (keeps the leading char).
+  // If the cell starts with tab or CR, strip the leading char and prepend apostrophe.
   if (/^[=+\-@]/.test(text)) {
     text = `'${text}`;
+  } else if (text.length > 0 && /^\t/.test(text)) {
+    text = `'${text.slice(1)}`;
+  } else if (text.length > 0 && /^\r/.test(text)) {
+    text = `'${text.slice(1)}`;
   }
   if (/[",\r\n]/.test(text)) {
     return `"${text.replace(/"/g, '""')}"`;
@@ -161,8 +169,11 @@ export class AdminQueryService {
     if (query.q) {
       where.brand = { name: { contains: query.q.trim(), mode: "insensitive" } };
     }
+    if (query.lowBalanceOnly) {
+      where.balancePaise = { lt: 50_000 };
+    }
 
-    const [rows, totals] = await Promise.all([
+    const [rows, totals, lowCount] = await Promise.all([
       this.prisma.wallet.findMany({
         where: { AND: [where, cursorWhere(query.cursor)] },
         include: {
@@ -172,6 +183,7 @@ export class AdminQueryService {
         take: limit + 1,
       }),
       this.prisma.wallet.aggregate({ _sum: { balancePaise: true } }),
+      this.prisma.wallet.count({ where: { balancePaise: { lt: 50_000 } } }),
     ]);
 
     const page = pageResult(rows, limit);
@@ -187,6 +199,7 @@ export class AdminQueryService {
       })),
       nextCursor: page.nextCursor,
       totalBalancePaise: totals._sum.balancePaise ?? 0,
+      lowBalanceCount: lowCount,
     };
   }
 
@@ -294,11 +307,15 @@ export class AdminQueryService {
     const where: Record<string, unknown> = {};
     if (query.status) where.status = query.status;
     if (query.brandId) where.brandId = query.brandId;
+    if (query.paymentMode) where.paymentMode = query.paymentMode;
+    if (query.source) where.source = query.source;
     if (query.q) {
+      const q = query.q.trim();
       where.OR = [
-        { orderId: { contains: query.q.trim(), mode: "insensitive" } },
-        { customerName: { contains: query.q.trim(), mode: "insensitive" } },
-        { customerPhone: { contains: query.q.trim() } },
+        { orderId: { contains: q, mode: "insensitive" } },
+        { customerName: { contains: q, mode: "insensitive" } },
+        { customerPhone: { contains: q } },
+        { awb: { contains: q, mode: "insensitive" } },
       ];
     }
     if (query.from || query.to) {
@@ -336,6 +353,12 @@ export class AdminQueryService {
         status: order.status,
         courier: order.courier,
         awb: order.awb,
+        pickupDate: order.pickupDate,
+        expectedDelivery: order.expectedDelivery,
+        ndrReason: order.ndrReason,
+        ndrAttempts: order.ndrAttempts,
+        isOnHold: order.isOnHold,
+        incompleteAddress: order.incompleteAddress,
         source: order.source,
         createdAt: order.createdAt,
         updatedAt: order.updatedAt,
@@ -350,6 +373,8 @@ export class AdminQueryService {
       include: {
         brand: { select: { id: true, name: true, status: true } },
         shipment: true,
+        ndrCase: true,
+        returnCase: true,
       },
     });
     if (!order) throw new NotFoundException("Order not found");
@@ -377,10 +402,205 @@ export class AdminQueryService {
       status: order.status,
       courier: order.courier,
       awb: order.awb,
+      pickupDate: order.pickupDate,
+      expectedDelivery: order.expectedDelivery,
+      shippedAt: order.shippedAt,
+      deliveredAt: order.deliveredAt,
+      ndrReason: order.ndrReason,
+      ndrAttempts: order.ndrAttempts,
+      isOnHold: order.isOnHold,
+      incompleteAddress: order.incompleteAddress,
       source: order.source,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
       shipment: order.shipment,
+      ndrCase: order.ndrCase,
+      returnCase: order.returnCase,
+    };
+  }
+
+  async listShipments(query: ShipmentListQueryDto) {
+    const limit = query.limit ?? 25;
+    const where: Record<string, unknown> = {};
+    if (query.status) where.status = query.status;
+    if (query.provider) where.provider = query.provider;
+    if (query.brandId) where.order = { brandId: query.brandId };
+    if (query.q) {
+      const q = query.q.trim();
+      where.OR = [
+        { awb: { contains: q, mode: "insensitive" } },
+        { order: { orderId: { contains: q, mode: "insensitive" } } },
+        { order: { customerPhone: { contains: q } } },
+      ];
+    }
+
+    const rows = await this.prisma.shipment.findMany({
+      where: { AND: [where, cursorWhere(query.cursor)] },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderId: true,
+            brandId: true,
+            customerName: true,
+            customerPhone: true,
+            city: true,
+            state: true,
+            pincode: true,
+            paymentMode: true,
+            amount: true,
+            brand: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: CURSOR_ORDER,
+      take: limit + 1,
+    });
+
+    const page = pageResult(rows, limit);
+    return {
+      data: page.data.map((s) => ({
+        id: s.id,
+        awb: s.awb,
+        orderDbId: s.order.id,
+        orderId: s.order.orderId,
+        brandId: s.order.brandId,
+        brandName: s.order.brand?.name ?? null,
+        customerName: s.order.customerName,
+        customerPhone: s.order.customerPhone,
+        destination: `${s.order.city}, ${s.order.state} ${s.order.pincode}`,
+        courier: s.courier,
+        provider: s.provider,
+        service: s.service,
+        status: s.status,
+        pickupDate: s.pickupDate,
+        expectedDelivery: s.expectedDelivery,
+        quotedAmountPaise: s.quotedAmountPaise,
+        rtoAmountPaise: s.rtoAmountPaise,
+        isDemo: s.isDemo,
+        scansCount: Array.isArray(s.scans) ? s.scans.length : 0,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+      })),
+      nextCursor: page.nextCursor,
+    };
+  }
+
+  async listNdrCases(query: NdrListQueryDto) {
+    const limit = query.limit ?? 25;
+    const where: Record<string, unknown> = {};
+    if (query.status) where.status = query.status;
+    if (query.brandId) where.order = { brandId: query.brandId };
+    if (query.q) {
+      const q = query.q.trim();
+      where.OR = [
+        { awb: { contains: q, mode: "insensitive" } },
+        { customerPhone: { contains: q } },
+        { order: { orderId: { contains: q, mode: "insensitive" } } },
+      ];
+    }
+
+    const rows = await this.prisma.nDRCase.findMany({
+      where: { AND: [where, cursorWhere(query.cursor)] },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderId: true,
+            brandId: true,
+            customerName: true,
+            city: true,
+            state: true,
+            paymentMode: true,
+            amount: true,
+            brand: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: CURSOR_ORDER,
+      take: limit + 1,
+    });
+
+    const page = pageResult(rows, limit);
+    return {
+      data: page.data.map((ndr) => ({
+        id: ndr.id,
+        orderDbId: ndr.order.id,
+        orderId: ndr.order.orderId,
+        brandId: ndr.order.brandId,
+        brandName: ndr.order.brand?.name ?? null,
+        customerName: ndr.order.customerName,
+        customerPhone: ndr.customerPhone,
+        destination: `${ndr.order.city}, ${ndr.order.state}`,
+        awb: ndr.awb,
+        reason: ndr.reason,
+        attempts: ndr.attempts,
+        status: ndr.status,
+        paymentMode: ndr.order.paymentMode,
+        amountPaise: Math.round(Number(ndr.order.amount) * 100),
+        createdAt: ndr.createdAt,
+        updatedAt: ndr.updatedAt,
+      })),
+      nextCursor: page.nextCursor,
+    };
+  }
+
+  async listReturnCases(query: ReturnListQueryDto) {
+    const limit = query.limit ?? 25;
+    const where: Record<string, unknown> = {};
+    if (query.status) where.status = query.status;
+    if (query.brandId) where.order = { brandId: query.brandId };
+    if (query.q) {
+      const q = query.q.trim();
+      where.OR = [
+        { awb: { contains: q, mode: "insensitive" } },
+        { order: { orderId: { contains: q, mode: "insensitive" } } },
+      ];
+    }
+
+    const rows = await this.prisma.returnCase.findMany({
+      where: { AND: [where, cursorWhere(query.cursor)] },
+      include: {
+        order: {
+          select: {
+            id: true,
+            orderId: true,
+            brandId: true,
+            customerName: true,
+            customerPhone: true,
+            city: true,
+            state: true,
+            paymentMode: true,
+            amount: true,
+            brand: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: CURSOR_ORDER,
+      take: limit + 1,
+    });
+
+    const page = pageResult(rows, limit);
+    return {
+      data: page.data.map((ret) => ({
+        id: ret.id,
+        orderDbId: ret.order.id,
+        orderId: ret.order.orderId,
+        brandId: ret.order.brandId,
+        brandName: ret.order.brand?.name ?? null,
+        customerName: ret.order.customerName,
+        customerPhone: ret.order.customerPhone,
+        destination: `${ret.order.city}, ${ret.order.state}`,
+        awb: ret.awb,
+        status: ret.status,
+        expectedReturnDate: ret.expectedReturnDate,
+        rtoChargePaise: Math.round(Number(ret.rtoCharge) * 100),
+        paymentMode: ret.order.paymentMode,
+        amountPaise: Math.round(Number(ret.order.amount) * 100),
+        createdAt: ret.createdAt,
+        updatedAt: ret.updatedAt,
+      })),
+      nextCursor: page.nextCursor,
     };
   }
 

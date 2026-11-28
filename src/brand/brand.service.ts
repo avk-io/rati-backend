@@ -11,6 +11,83 @@ function newApiKey() {
   return `rati_live_${crypto.randomBytes(32).toString("base64url")}`;
 }
 
+export interface BrandCheckoutConfig {
+  prepaidDiscountPct: number;
+  freeShippingThreshold: number;
+  codEnabled: boolean;
+  couponsEnabled: boolean;
+  addonsEnabled: boolean;
+  allowedOrigins: string;
+}
+
+const DEFAULT_CHECKOUT_CONFIG: BrandCheckoutConfig = {
+  prepaidDiscountPct: 5,
+  freeShippingThreshold: 499,
+  codEnabled: true,
+  couponsEnabled: true,
+  addonsEnabled: true,
+  allowedOrigins: "",
+};
+
+function normalizeCheckoutConfig(
+  raw: unknown,
+  existing?: unknown,
+): BrandCheckoutConfig {
+  const base =
+    existing && typeof existing === "object" && !Array.isArray(existing)
+      ? (existing as Partial<BrandCheckoutConfig>)
+      : {};
+  const input =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Partial<BrandCheckoutConfig>)
+      : {};
+
+  const prepaidDiscountPct = Number(
+    input.prepaidDiscountPct ?? base.prepaidDiscountPct ?? DEFAULT_CHECKOUT_CONFIG.prepaidDiscountPct,
+  );
+  const freeShippingThreshold = Number(
+    input.freeShippingThreshold ??
+      base.freeShippingThreshold ??
+      DEFAULT_CHECKOUT_CONFIG.freeShippingThreshold,
+  );
+
+  return {
+    prepaidDiscountPct:
+      Number.isFinite(prepaidDiscountPct) && prepaidDiscountPct >= 0 && prepaidDiscountPct <= 50
+        ? Math.round(prepaidDiscountPct * 100) / 100
+        : DEFAULT_CHECKOUT_CONFIG.prepaidDiscountPct,
+    freeShippingThreshold:
+      Number.isFinite(freeShippingThreshold) &&
+      freeShippingThreshold >= 0 &&
+      freeShippingThreshold <= 100_000
+        ? Math.round(freeShippingThreshold * 100) / 100
+        : DEFAULT_CHECKOUT_CONFIG.freeShippingThreshold,
+    codEnabled:
+      typeof input.codEnabled === "boolean"
+        ? input.codEnabled
+        : typeof base.codEnabled === "boolean"
+          ? base.codEnabled
+          : DEFAULT_CHECKOUT_CONFIG.codEnabled,
+    couponsEnabled:
+      typeof input.couponsEnabled === "boolean"
+        ? input.couponsEnabled
+        : typeof base.couponsEnabled === "boolean"
+          ? base.couponsEnabled
+          : DEFAULT_CHECKOUT_CONFIG.couponsEnabled,
+    addonsEnabled:
+      typeof input.addonsEnabled === "boolean"
+        ? input.addonsEnabled
+        : typeof base.addonsEnabled === "boolean"
+          ? base.addonsEnabled
+          : DEFAULT_CHECKOUT_CONFIG.addonsEnabled,
+    allowedOrigins: String(
+      input.allowedOrigins ?? base.allowedOrigins ?? DEFAULT_CHECKOUT_CONFIG.allowedOrigins,
+    )
+      .trim()
+      .slice(0, 500),
+  };
+}
+
 export interface CreateBrandInput {
   name: string;
   city: string;
@@ -195,6 +272,7 @@ export class BrandService {
       status?: string;
       name?: string;
       tagline?: string | null;
+      checkoutConfig?: Partial<BrandCheckoutConfig>;
     },
   ) {
     const brand = await this.prisma.brand.findUnique({ where: { id: brandId } });
@@ -255,11 +333,75 @@ export class BrandService {
       patch.tagline = tagline;
     }
 
+    if (data.checkoutConfig !== undefined) {
+      patch.checkoutConfig = normalizeCheckoutConfig(
+        data.checkoutConfig,
+        brand.checkoutConfig,
+      );
+    }
+
     if (Object.keys(patch).length === 0) {
       throw new BadRequestException("No updatable fields supplied");
     }
 
     await this.prisma.brand.update({ where: { id: brandId }, data: patch });
+    return this.getAdminBrand(brandId);
+  }
+
+  async addPickupAddress(
+    brandId: string,
+    input: {
+      label: string;
+      house: string;
+      landmark?: string;
+      city: string;
+      state: string;
+      pincode: string;
+      isDefault?: boolean;
+    },
+  ) {
+    const brand = await this.prisma.brand.findUnique({ where: { id: brandId } });
+    if (!brand) throw new NotFoundException("Brand not found");
+
+    return this.prisma.$transaction(async (tx) => {
+      if (input.isDefault) {
+        await tx.pickupAddress.updateMany({
+          where: { brandId },
+          data: { isDefault: false },
+        });
+      }
+      return tx.pickupAddress.create({
+        data: {
+          brandId,
+          label: input.label.trim().slice(0, 100),
+          house: input.house.trim().slice(0, 200),
+          landmark: input.landmark ? input.landmark.trim().slice(0, 200) : null,
+          city: input.city.trim().slice(0, 80),
+          state: input.state.trim().slice(0, 80),
+          pincode: input.pincode.trim(),
+          isDefault: Boolean(input.isDefault),
+        },
+      });
+    });
+  }
+
+  async setDefaultPickupAddress(brandId: string, addressId: string) {
+    const address = await this.prisma.pickupAddress.findFirst({
+      where: { id: addressId, brandId },
+    });
+    if (!address) throw new NotFoundException("Pickup address not found");
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.pickupAddress.updateMany({
+        where: { brandId },
+        data: { isDefault: false },
+      });
+      await tx.pickupAddress.update({
+        where: { id: addressId },
+        data: { isDefault: true },
+      });
+    });
+
     return this.getAdminBrand(brandId);
   }
 
@@ -290,6 +432,7 @@ export class BrandService {
       webhookUrl: brand.webhookUrl,
       hasWebhookSecret: !!brand.webhookSecret,
       codFee: brand.codFee,
+      checkoutConfig: normalizeCheckoutConfig(brand.checkoutConfig),
       wallet: wallet ? { id: wallet.id, balancePaise: wallet.balancePaise } : null,
       orderCount: brand._count.orders,
       pickupAddresses: brand.pickupAddresses,

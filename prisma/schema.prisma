@@ -19,6 +19,7 @@ model Brand {
   webhookUrl       String?
   webhookSecret    String?
   codFee           Float             @default(0)
+  checkoutConfig   Json?
   status           String            @default("active") // active | suspended
   pickupAddresses  PickupAddress[]
   orders           Order[]

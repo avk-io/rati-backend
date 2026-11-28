@@ -2,6 +2,7 @@ import { Module } from "@nestjs/common";
 import { BrandModule } from "../brand/brand.module";
 import { WalletModule } from "../wallet/wallet.module";
 import { WebhooksModule } from "../webhooks/webhooks.module";
+import { AdminAnalyticsService } from "./admin-analytics.service";
 import { AdminAuditInterceptor } from "./admin-audit.interceptor";
 import { AdminAuditService } from "./admin-audit.service";
 import { AdminAuthController } from "./admin-auth.controller";
@@ -24,6 +25,7 @@ import { AdminSessionService } from "./admin-session.service";
   providers: [
     AdminSessionService,
     AdminQueryService,
+    AdminAnalyticsService,
     AdminAuditService,
     AdminSessionGuard,
     AdminRolesGuard,

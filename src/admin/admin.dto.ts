@@ -140,6 +140,63 @@ export class CreateBrandDto {
   pickup?: PickupDto;
 }
 
+export class CheckoutConfigDto {
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(50)
+  prepaidDiscountPct?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(100_000)
+  freeShippingThreshold?: number;
+
+  @IsOptional()
+  codEnabled?: boolean;
+
+  @IsOptional()
+  couponsEnabled?: boolean;
+
+  @IsOptional()
+  addonsEnabled?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  allowedOrigins?: string;
+}
+
+export class CreatePickupAddressDto {
+  @IsString()
+  @Length(1, 100)
+  label: string;
+
+  @IsString()
+  @Length(3, 200)
+  house: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  landmark?: string;
+
+  @IsString()
+  @Length(1, 80)
+  city: string;
+
+  @IsString()
+  @Length(1, 80)
+  state: string;
+
+  @Matches(/^\d{6}$/)
+  pincode: string;
+
+  @IsOptional()
+  isDefault?: boolean;
+}
+
 export class UpdateBrandDto {
   @IsOptional()
   @IsString()
@@ -170,6 +227,12 @@ export class UpdateBrandDto {
   @IsOptional()
   @IsIn(["active", "suspended"])
   status?: "active" | "suspended";
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => CheckoutConfigDto)
+  checkoutConfig?: CheckoutConfigDto;
 }
 
 export class WalletAdjustmentDto {
@@ -268,6 +331,9 @@ export class WalletListQueryDto extends CursorQueryDto {
   @IsString()
   @MaxLength(120)
   q?: string;
+
+  @IsOptional()
+  lowBalanceOnly?: boolean;
 }
 
 export class OrderListQueryDto extends DateRangeQueryDto {
@@ -280,6 +346,77 @@ export class OrderListQueryDto extends DateRangeQueryDto {
   @IsString()
   @MaxLength(100)
   status?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  brandId?: string;
+
+  @IsOptional()
+  @IsIn(["prepaid", "cod"])
+  paymentMode?: "prepaid" | "cod";
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  source?: string;
+}
+
+export class AnalyticsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @IsIn([7, 14, 30])
+  windowDays?: 7 | 14 | 30;
+}
+
+export class ShipmentListQueryDto extends CursorQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  q?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  status?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  provider?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  brandId?: string;
+}
+
+export class NdrListQueryDto extends CursorQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  q?: string;
+
+  @IsOptional()
+  @IsIn(["pending", "resolved", "returned"])
+  status?: "pending" | "resolved" | "returned";
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  brandId?: string;
+}
+
+export class ReturnListQueryDto extends CursorQueryDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  q?: string;
+
+  @IsOptional()
+  @IsIn(["pending", "in_transit", "returned"])
+  status?: "pending" | "in_transit" | "returned";
 
   @IsOptional()
   @IsString()

@@ -14,6 +14,38 @@ const SECRET_KEY = /password|secret|token|apikey|api_key|authorization|cookie/i;
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_TEXT = 500;
 
+/**
+ * Explicit allowlist of non-secret body fields recorded in AuditLog metadata.
+ * Unlisted keys (including arbitrary fields or secrets) are dropped so audit
+ * rows remain concise and never persist sensitive credentials.
+ */
+const ALLOWED_BODY_FIELDS = new Set([
+  "name",
+  "city",
+  "state",
+  "pincode",
+  "tagline",
+  "returnUrl",
+  "webhookUrl",
+  "codFee",
+  "initialBalanceRupees",
+  "status",
+  "role",
+  "email",
+  "type",
+  "amountPaise",
+  "reason",
+  "idempotencyKey",
+  "label",
+  "house",
+  "landmark",
+  "isDefault",
+  "prepaidDiscountPct",
+  "freeShippingThreshold",
+  "codEnabled",
+  "allowedOrigins",
+]);
+
 function sanitize(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
   if (depth > 4) return "[TRUNCATED]";
@@ -32,6 +64,16 @@ function sanitize(value: unknown, depth = 0): unknown {
     return output;
   }
   return String(value);
+}
+
+function sanitizeAllowedBody(body: unknown): Record<string, unknown> | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const output: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+    if (!ALLOWED_BODY_FIELDS.has(key)) continue;
+    output[key] = SECRET_KEY.test(key) ? "[REDACTED]" : sanitize(value, 1);
+  }
+  return Object.keys(output).length > 0 ? output : undefined;
 }
 
 /**
@@ -70,6 +112,7 @@ export class AdminAuditInterceptor implements NestInterceptor {
           response?.id ||
           null;
 
+        const allowedBody = sanitizeAllowedBody(request.body);
         await this.audit.record(request, {
           action,
           targetType: action.split(".")[0] || null,
@@ -77,8 +120,9 @@ export class AdminAuditInterceptor implements NestInterceptor {
           metadata: {
             method,
             path: String(request.originalUrl || request.url || "").split("?")[0],
+            adminId: request.adminId || request.admin?.id || null,
             params: sanitize(params),
-            body: sanitize(request.body),
+            ...(allowedBody ? { body: allowedBody } : {}),
           },
         });
         return response;
