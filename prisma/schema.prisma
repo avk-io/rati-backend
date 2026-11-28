@@ -1,0 +1,361 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Brand {
+  id               String            @id @default(uuid())
+  name             String
+  tagline          String?
+  city             String
+  state            String
+  pincode          String
+  apiKeyPrefix     String?
+  apiKeyHash       String?           @unique
+  returnUrl        String?
+  webhookUrl       String?
+  webhookSecret    String?
+  codFee           Float             @default(0)
+  status           String            @default("active") // active | suspended
+  pickupAddresses  PickupAddress[]
+  orders           Order[]
+  checkoutSessions CheckoutSession[]
+  customers        Customer[]
+  wallets          Wallet[]
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model PickupAddress {
+  id        String   @id @default(uuid())
+  brandId   String
+  brand     Brand    @relation(fields: [brandId], references: [id])
+  label     String
+  house     String
+  landmark  String?
+  city      String
+  state     String
+  pincode   String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Order {
+  id                String           @id @default(uuid())
+  orderId           String           @unique // RATI-XXXXXX
+  brandId           String?
+  brand             Brand?           @relation(fields: [brandId], references: [id])
+  sessionId         String?          @unique // Idempotency key from checkout session
+  checkoutSession   CheckoutSession? @relation(fields: [sessionId], references: [id])
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  customerName      String
+  customerPhone     String
+  customerEmail     String?
+  city              String
+  state             String
+  pincode           String
+  addressHouse      String
+  addressLandmark   String?
+  addressType       String           @default("residential")
+  items             Json // OrderItem[]
+  amount            Float
+  paymentMode       String           @default("prepaid") // prepaid | cod
+  codAmount         Float?
+  status            String           @default("New")
+  courier           String           @default("Blue Dart")
+  awb               String?
+  pickupDate        String?
+  expectedDelivery  String?
+  weight            Float            @default(0.5)
+  length            Float            @default(10)
+  breadth           Float            @default(10)
+  height            Float            @default(10)
+  shippedAt         String?
+  deliveredAt       String?
+  ndrReason         String?
+  ndrAttempts       Int              @default(0)
+  isDuplicate       Boolean          @default(false)
+  isOnHold          Boolean          @default(false)
+  incompleteAddress Boolean          @default(false)
+  source            String           @default("Manual") // Shopify | WooCommerce | Rati Checkout | Manual
+  shipment          Shipment?
+  ndrCase           NDRCase?
+  returnCase        ReturnCase?
+
+  @@index([brandId, createdAt])
+  @@index([status])
+  @@index([awb])
+}
+
+model Shipment {
+  id                    String    @id @default(uuid())
+  awb                   String?   @unique
+  orderId               String    @unique
+  order                 Order     @relation(fields: [orderId], references: [id])
+  courier               String    @default("Blue Dart")
+  provider              String    @default("manual") // demo adapter id: bluedart | dtdc
+  service               String // Surface | Air
+  serviceCode           String?
+  providerShipmentId    String?
+  pickupDate            String
+  expectedDelivery      String
+  status                String    @default("Pickup Scheduled")
+  scans                 Json      @default("[]") // {status, location, time}[]
+  quotedAmountPaise     Int?
+  rtoAmountPaise        Int?
+  chargeableWeightGrams Int?
+  /**
+   * True when booked through a demo adapter. Never present this as a real booking.
+   */
+  isDemo                Boolean   @default(false)
+  cancelledAt           DateTime?
+  cancelReason          String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+/// One row per booking request. The unique pair makes a double click return the
+/// same attempt instead of creating a second shipment.
+model BookingAttempt {
+  id             String   @id @default(uuid())
+  brandId        String
+  orderId        String
+  orderRef       String
+  idempotencyKey String   @unique
+  provider       String
+  serviceCode    String
+  state          String   @default("pending") // pending | booked | failed | unknown
+  awb            String?
+  errorCode      String?
+  errorMessage   String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([orderId, idempotencyKey])
+  @@index([brandId, createdAt])
+}
+
+model NDRCase {
+  id            String   @id @default(uuid())
+  orderId       String   @unique
+  order         Order    @relation(fields: [orderId], references: [id])
+  awb           String
+  reason        String
+  attempts      Int      @default(1)
+  customerPhone String
+  status        String   @default("pending") // pending | resolved | returned
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model ReturnCase {
+  id                 String   @id @default(uuid())
+  orderId            String   @unique
+  order              Order    @relation(fields: [orderId], references: [id])
+  awb                String
+  status             String   @default("pending") // pending | in_transit | returned
+  expectedReturnDate String
+  rtoCharge          Float    @default(0)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+}
+
+model Wallet {
+  id            String        @id @default(uuid())
+  brandId       String?       @unique
+  brand         Brand?        @relation(fields: [brandId], references: [id])
+  balancePaise  Int           @default(0)
+  ledgerEntries LedgerEntry[]
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+}
+
+/// Append-only wallet ledger. Amounts are positive integer paise; the entry type
+/// determines whether the amount is added to or subtracted from the balance.
+model LedgerEntry {
+  id             String     @id @default(uuid())
+  walletId       String
+  wallet         Wallet     @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  adminId        String?
+  admin          AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  type           String // credit | debit | refund | adjustment_credit | adjustment_debit
+  amountPaise    Int
+  reason         String
+  reference      String?
+  idempotencyKey String
+  createdAt      DateTime   @default(now())
+
+  @@unique([walletId, idempotencyKey])
+  @@index([walletId, createdAt])
+  @@index([type, createdAt])
+}
+
+model Customer {
+  id            String            @id @default(uuid())
+  brandId       String?
+  brand         Brand?            @relation(fields: [brandId], references: [id])
+  name          String
+  phone         String
+  email         String?
+  city          String
+  state         String
+  orderIds      String[]          @default([])
+  totalOrders   Int               @default(0)
+  totalSpent    Float             @default(0)
+  lastOrderDate String
+  tag           String            @default("New") // New | Repeat
+  addresses     CustomerAddress[]
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@unique([brandId, phone])
+  @@index([brandId, createdAt])
+}
+
+model WebhookDelivery {
+  id            String    @id @default(uuid())
+  deliveryId    String // stable id sent as X-Rati-Delivery-Id; retries reuse it
+  tenantId      String
+  eventType     String
+  payload       Json
+  url           String
+  httpStatus    Int?
+  attemptNumber Int       @default(1)
+  deliveredAt   DateTime?
+  errorMessage  String?
+  createdAt     DateTime  @default(now())
+
+  @@index([deliveryId])
+  @@index([tenantId, createdAt])
+  @@index([eventType, createdAt])
+}
+
+model CheckoutSession {
+  id          String   @id // e.g. chk_...
+  brandId     String
+  brand       Brand    @relation(fields: [brandId], references: [id])
+  items       Json // [{ name, sku?, quantity, unitPricePaise, price }]
+  subtotal    Float // in rupees
+  codFee      Float    @default(0) // in rupees
+  totalAmount Float // in rupees (amount to collect)
+  weight      Float    @default(0.5)
+  status      String   @default("active") // active | completed | expired
+  order       Order?
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([brandId, createdAt])
+  @@index([expiresAt])
+}
+
+model OtpVerification {
+  id         String    @id @default(uuid())
+  phone      String
+  otpHash    String
+  sessionId  String?
+  brandId    String?
+  ip         String?
+  expiresAt  DateTime
+  verified   Boolean   @default(false)
+  consumedAt DateTime?
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now())
+
+  @@index([phone, createdAt])
+  @@index([sessionId, phone])
+  @@index([expiresAt])
+}
+
+model CustomerAddress {
+  id         String   @id @default(uuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  house      String
+  landmark   String?
+  city       String
+  state      String
+  pincode    String
+  type       String   @default("residential")
+  isDefault  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Super admin
+// ---------------------------------------------------------------------------
+
+model AdminUser {
+  id                 String         @id @default(uuid())
+  email              String         @unique
+  passwordHash       String
+  role               String         @default("admin") // admin | finance
+  status             String         @default("active") // active | disabled
+  failedAttempts     Int            @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  totpSecret         String?
+  mustChangePassword Boolean        @default(true)
+  sessions           AdminSession[]
+  auditLogs          AuditLog[]
+  ledgerEntries      LedgerEntry[]
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model AdminSession {
+  id         String    @id @default(uuid())
+  adminId    String
+  admin      AdminUser @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  expiresAt  DateTime
+  revokedAt  DateTime?
+
+  @@index([adminId, revokedAt])
+  @@index([expiresAt])
+}
+
+/// Append-only by database trigger. UPDATE and DELETE raise an exception.
+model AuditLog {
+  id         String     @id @default(uuid())
+  adminId    String?
+  admin      AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  action     String
+  targetType String?
+  targetId   String?
+  metadata   Json?
+  ip         String?
+  userAgent  String?
+  requestId  String?
+  createdAt  DateTime   @default(now())
+
+  @@index([adminId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+}
+
+model AdminLoginAttempt {
+  id        String   @id @default(uuid())
+  ip        String
+  email     String
+  success   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([ip, createdAt])
+  @@index([email, createdAt])
+}
