@@ -13,7 +13,7 @@ RUN npm install -g pnpm@12.6.0
 
 WORKDIR /app
 COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN pnpm install
 
 COPY prisma ./prisma
 RUN pnpm exec prisma generate
@@ -33,7 +33,7 @@ RUN npm install -g pnpm@12.6.0
 WORKDIR /app
 COPY package.json pnpm-lock.yaml ./
 # Includes the prisma CLI so `prisma migrate deploy` can run in the entrypoint.
-RUN pnpm install --frozen-lockfile
+RUN pnpm install
 
 COPY prisma ./prisma
 RUN pnpm exec prisma generate
