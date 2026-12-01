@@ -26,6 +26,7 @@ model Brand {
   checkoutSessions CheckoutSession[]
   customers        Customer[]
   wallets          Wallet[]
+  walletTopups     WalletTopup[]
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
 
@@ -111,34 +112,39 @@ model Shipment {
   status                String    @default("Pickup Scheduled")
   scans                 Json      @default("[]") // {status, location, time}[]
   quotedAmountPaise     Int?
+  wholesaleCostPaise    Int?
   rtoAmountPaise        Int?
   chargeableWeightGrams Int?
   /**
    * True when booked through a demo adapter. Never present this as a real booking.
    */
-  isDemo                Boolean   @default(false)
+  isDemo                Boolean                @default(false)
   cancelledAt           DateTime?
   cancelReason          String?
-  createdAt             DateTime  @default(now())
-  updatedAt             DateTime  @updatedAt
+  courierLedgerEntries  CourierLedgerEntry[]
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
 }
 
 /// One row per booking request. The unique pair makes a double click return the
 /// same attempt instead of creating a second shipment.
+/// Note: A PostgreSQL partial unique index ("BookingAttempt_orderId_active_key")
+/// also enforces at most one row per orderId in ('pending', 'booked', 'unknown').
 model BookingAttempt {
-  id             String   @id @default(uuid())
+  id             String      @id @default(uuid())
   brandId        String
   orderId        String
   orderRef       String
-  idempotencyKey String   @unique
+  idempotencyKey String      @unique
   provider       String
   serviceCode    String
-  state          String   @default("pending") // pending | booked | failed | unknown
+  state          String      @default("pending") // pending | booked | failed | unknown
   awb            String?
   errorCode      String?
   errorMessage   String?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  walletHold     WalletHold?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
 
   @@unique([orderId, idempotencyKey])
   @@index([brandId, createdAt])
@@ -174,9 +180,112 @@ model Wallet {
   brandId       String?       @unique
   brand         Brand?        @relation(fields: [brandId], references: [id])
   balancePaise  Int           @default(0)
+  heldPaise     Int           @default(0)
   ledgerEntries LedgerEntry[]
+  holds         WalletHold[]
+  topups        WalletTopup[]
   createdAt     DateTime      @default(now())
   updatedAt     DateTime      @updatedAt
+}
+
+/// Active/settled reservation against a brand's wallet during an external courier call.
+model WalletHold {
+  id               String         @id @default(uuid())
+  walletId         String
+  wallet           Wallet         @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  bookingAttemptId String         @unique
+  bookingAttempt   BookingAttempt @relation(fields: [bookingAttemptId], references: [id], onDelete: Cascade)
+  amountPaise      Int
+  status           String         @default("active") // active | captured | released
+  expiresAt        DateTime
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([walletId, status])
+  @@index([status, expiresAt])
+}
+
+/// Razorpay direct wallet recharge orders (Merchant of Record: Rati).
+model WalletTopup {
+  id                   String    @id @default(uuid())
+  brandId              String
+  brand                Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  walletId             String
+  wallet               Wallet    @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  requestedAmountPaise Int
+  gatewayFeePaise      Int       @default(0)
+  payableAmountPaise   Int
+  currency             String    @default("INR")
+  razorpayOrderId      String?   @unique
+  razorpayPaymentId    String?   @unique
+  status               String    @default("created") // created | attempted | captured | failed | refunded | disputed | expired
+  idempotencyKey       String
+  failureCode          String?
+  failureReason        String?
+  capturedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@unique([brandId, idempotencyKey])
+  @@index([brandId, createdAt])
+  @@index([status, createdAt])
+}
+
+/// Inbound payment gateway webhook audit & replay-protection log.
+model PaymentWebhookEvent {
+  id                String    @id @default(uuid())
+  provider          String    @default("razorpay")
+  eventId           String    @unique
+  eventType         String
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  payload           Json
+  status            String    @default("received") // received | processed | ignored | failed
+  processedAt       DateTime?
+  errorMessage      String?
+  createdAt         DateTime  @default(now())
+
+  @@index([provider, eventType, createdAt])
+  @@index([razorpayOrderId])
+  @@index([razorpayPaymentId])
+}
+
+/// Rati's wholesale partner float / credit pool per courier (e.g. "dtdc").
+model CourierAccount {
+  id                         String               @id @default(uuid())
+  provider                   String               @unique
+  displayName                String
+  balancePaise               Int                  @default(0)
+  lowBalanceThresholdPaise   Int                  @default(2500000)
+  criticalStopThresholdPaise Int                  @default(200000)
+  lastSyncedAt               DateTime?
+  ledgerEntries              CourierLedgerEntry[]
+  createdAt                  DateTime             @default(now())
+  updatedAt                  DateTime             @updatedAt
+}
+
+/// Append-only wholesale courier ledger. Amounts are positive integer paise;
+/// entry type determines sign.
+model CourierLedgerEntry {
+  id                String         @id @default(uuid())
+  courierAccountId  String
+  courierAccount    CourierAccount @relation(fields: [courierAccountId], references: [id], onDelete: Cascade)
+  adminId           String?
+  admin             AdminUser?     @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  type              String // topup | shipment_cost | shipment_refund | rto_cost | adjustment_credit | adjustment_debit
+  amountPaise       Int
+  brandChargedPaise Int?
+  shipmentId        String?
+  shipment          Shipment?      @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  reference         String?
+  reason            String
+  idempotencyKey    String
+  createdAt         DateTime       @default(now())
+
+  @@unique([courierAccountId, idempotencyKey])
+  @@index([courierAccountId, createdAt])
+  @@index([type, createdAt])
+  @@index([shipmentId])
 }
 
 /// Append-only wallet ledger. Amounts are positive integer paise; the entry type
@@ -305,10 +414,11 @@ model AdminUser {
   lastLoginAt        DateTime?
   totpSecret         String?
   mustChangePassword Boolean        @default(true)
-  sessions           AdminSession[]
-  auditLogs          AuditLog[]
-  ledgerEntries      LedgerEntry[]
-  createdAt          DateTime       @default(now())
+  sessions             AdminSession[]
+  auditLogs            AuditLog[]
+  ledgerEntries        LedgerEntry[]
+  courierLedgerEntries CourierLedgerEntry[]
+  createdAt            DateTime             @default(now())
   updatedAt          DateTime       @updatedAt
 
   @@index([status])
@@ -359,4 +469,11 @@ model AdminLoginAttempt {
 
   @@index([ip, createdAt])
   @@index([email, createdAt])
+}
+
+model CronLock {
+  name        String   @id
+  lockedUntil DateTime
+  lockedBy    String
+  updatedAt   DateTime @updatedAt
 }

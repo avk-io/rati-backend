@@ -1,5 +1,7 @@
 import { Controller, Get, Post, Param, Body, Req } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Request } from "express";
+import { CacheKey, CacheTTL } from "@nestjs/cache-manager";
 import { CheckoutService } from "./checkout.service";
 import { CurrentBrand } from "../auth/current-brand.decorator";
 import {
@@ -11,8 +13,6 @@ import {
 } from "./dto/checkout.dto";
 
 function getClientIp(req: Request): string | undefined {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string") return forwarded.split(",")[0].trim();
   return req.ip || req.socket?.remoteAddress;
 }
 
@@ -33,11 +33,15 @@ export class CheckoutController {
 
   // Hosted checkout fetches its own session.
   @Get("session/:sessionId")
+  @CacheKey("session")
+  @CacheTTL(60)
   getSession(@Param("sessionId") sessionId: string) {
     return this.service.getSession(sessionId);
   }
 
   @Get("sessions/:sessionId")
+  @CacheKey("sessions")
+  @CacheTTL(60)
   getSessions(@Param("sessionId") sessionId: string) {
     return this.service.getSession(sessionId);
   }
@@ -48,11 +52,13 @@ export class CheckoutController {
   }
 
   @Post("send-otp")
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
   sendOtp(@Body() dto: SendOtpDto, @Req() req: Request) {
     return this.service.sendOtp(dto.phone, dto.sessionId, getClientIp(req));
   }
 
   @Post("verify-otp")
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   verifyOtp(@Body() dto: VerifyOtpDto) {
     return this.service.verifyOtp(dto.phone, dto.otp, dto.sessionId);
   }

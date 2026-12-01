@@ -4,7 +4,7 @@ import { PrismaService } from "../prisma/prisma.service.js";
 import { Msg91Service } from "../msg91/msg91.service.js";
 import { BlueDartService } from "../blue-dart/blue-dart.service.js";
 import { WebhooksService } from "../webhooks/webhooks.service.js";
-import { BadRequestException, ConflictException, GoneException } from "@nestjs/common";
+import { BadRequestException, ConflictException, GoneException, ServiceUnavailableException } from "@nestjs/common";
 
 describe("CheckoutService", () => {
   let service: CheckoutService;
@@ -313,5 +313,15 @@ describe("CheckoutService", () => {
         state: "Maharashtra",
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it("refuses demo estimate fallback in production when no live courier quotes exist", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      await expect(service.getRates("400001", 0.5)).rejects.toThrow(ServiceUnavailableException);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
   });
 });

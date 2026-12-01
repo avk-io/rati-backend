@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
+import type { UpdateNdrDto } from "./dto/update-ndr.dto";
 
 function toFrontend(n: any) {
   return {
@@ -28,14 +29,22 @@ export class NdrService {
     return cases.map(toFrontend);
   }
 
-  async update(brandId: string, id: string, data: any) {
+  async update(brandId: string, id: string, data: UpdateNdrDto) {
     const ndr = await this.prisma.nDRCase.findFirst({
       where: { id, order: { brandId } },
       include: { order: { include: { shipment: true } } },
     });
     if (!ndr) throw new NotFoundException("NDR case not found");
 
-    // Return to origin
+    if (ndr.order && ["Delivered", "Cancelled", "RTO"].includes(ndr.order.status)) {
+      throw new BadRequestException(`Cannot update NDR case for a ${ndr.order.status} order`);
+    }
+    if (ndr.status === "returned") {
+      throw new BadRequestException("RTO has already been requested for this NDR case");
+    }
+
+    // Request Return to Origin without prematurely marking Shipment.status = "RTO";
+    // courier tracking confirmation transitions Shipment/Order to "RTO" and bills RTO freight.
     if (data.status === "returned" || data.action === "rto") {
       const expectedDate = new Date();
       expectedDate.setDate(expectedDate.getDate() + 4);
@@ -46,35 +55,32 @@ export class NdrService {
 
       await this.prisma.$transaction(async (tx) => {
         await tx.nDRCase.update({ where: { id }, data: { status: "returned" } });
-        await tx.order.update({ where: { id: ndr.orderId }, data: { status: "RTO" } });
 
         if (ndr.order?.shipment) {
           const scans = Array.isArray(ndr.order.shipment.scans)
             ? [...(ndr.order.shipment.scans as any[])]
             : [];
           scans.push({
-            status: "RTO Initiated",
-            location: "Destination Delivery Hub",
+            status: "RTO Requested",
+            location: "Rati Dashboard",
             time: new Date().toISOString(),
           });
           await tx.shipment.update({
             where: { id: ndr.order.shipment.id },
-            data: { status: "RTO", scans },
+            data: { scans },
           });
         }
 
-        // No wallet debit here: there is no courier invoice to reconcile yet.
-        // RTO freight is recorded once the courier bills it.
         await tx.returnCase.upsert({
           where: { orderId: ndr.orderId },
           create: {
             orderId: ndr.orderId,
             awb: ndr.awb,
-            status: "in_transit",
+            status: "pending",
             expectedReturnDate,
             rtoCharge: 0,
           },
-          update: { status: "in_transit", expectedReturnDate },
+          update: { expectedReturnDate },
         });
       });
 
@@ -103,44 +109,64 @@ export class NdrService {
       updatePayload.attempts = ndr.attempts + 1;
     }
 
+    const addressPatch: Record<string, string> = {};
     if (data.address) {
-      if (ndr.orderId) {
-        await this.prisma.order.update({
-          where: { id: ndr.orderId },
-          data: {
-            addressHouse: String(data.address.house || ndr.order?.addressHouse || ""),
-            city: String(data.address.city || ndr.order?.city || ""),
-            pincode: String(data.address.pincode || ndr.order?.pincode || ""),
-          },
-        });
+      if (data.address.house !== undefined) {
+        const house = data.address.house.trim();
+        if (house.length < 3) throw new BadRequestException("address.house must be at least 3 characters");
+        addressPatch.addressHouse = house;
       }
-      updatePayload.status = "resolved";
+      if (data.address.city !== undefined) {
+        const city = data.address.city.trim();
+        if (city.length < 2) throw new BadRequestException("address.city must be at least 2 characters");
+        addressPatch.city = city;
+      }
+      if (data.address.pincode !== undefined) {
+        const pincode = data.address.pincode.trim();
+        if (!/^\d{6}$/.test(pincode)) {
+          throw new BadRequestException("address.pincode must be a 6-digit Indian pincode");
+        }
+        addressPatch.pincode = pincode;
+      }
+      if (Object.keys(addressPatch).length > 0) {
+        updatePayload.status = "resolved";
+      }
     }
 
-    if (Object.keys(updatePayload).length === 0) {
+    if (Object.keys(updatePayload).length === 0 && Object.keys(addressPatch).length === 0) {
       throw new BadRequestException("No updatable fields supplied");
     }
 
-    if (ndr.order?.shipment) {
-      const scans = Array.isArray(ndr.order.shipment.scans)
-        ? [...(ndr.order.shipment.scans as any[])]
-        : [];
-      scans.push({
-        status: data.action === "reattempt" ? "Re-attempt Scheduled" : "Delivery Updated",
-        location: "Destination Delivery Hub",
-        time: new Date().toISOString(),
-      });
-      await this.prisma.shipment.update({
-        where: { id: ndr.order.shipment.id },
-        data: { scans },
-      });
-    }
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (ndr.orderId && Object.keys(addressPatch).length > 0) {
+        await tx.order.update({
+          where: { id: ndr.orderId },
+          data: addressPatch,
+        });
+      }
 
-    const n = await this.prisma.nDRCase.update({
-      where: { id },
-      data: updatePayload,
-      include: { order: true },
+      if (ndr.order?.shipment) {
+        const scans = Array.isArray(ndr.order.shipment.scans)
+          ? [...(ndr.order.shipment.scans as any[])]
+          : [];
+        scans.push({
+          status: data.action === "reattempt" ? "Re-attempt Scheduled" : "Delivery Updated",
+          location: "Destination Delivery Hub",
+          time: new Date().toISOString(),
+        });
+        await tx.shipment.update({
+          where: { id: ndr.order.shipment.id },
+          data: { scans },
+        });
+      }
+
+      return tx.nDRCase.update({
+        where: { id },
+        data: updatePayload,
+        include: { order: true },
+      });
     });
-    return toFrontend(n);
+
+    return toFrontend(updated);
   }
 }

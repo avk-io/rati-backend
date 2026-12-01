@@ -1,6 +1,14 @@
 import { Module } from "@nestjs/common";
-import { WebhooksService } from "./webhooks.service";
-import { WebhooksController } from "./webhooks.controller";
+import { CourierPoolModule } from "../couriers/courier-pool.module";
 import { PrismaModule } from "../prisma/prisma.module";
-@Module({ imports: [PrismaModule], controllers: [WebhooksController], providers: [WebhooksService], exports: [WebhooksService] })
+import { WalletModule } from "../wallet/wallet.module";
+import { WebhooksController } from "./webhooks.controller";
+import { WebhooksService } from "./webhooks.service";
+
+@Module({
+  imports: [PrismaModule, WalletModule, CourierPoolModule],
+  controllers: [WebhooksController],
+  providers: [WebhooksService],
+  exports: [WebhooksService],
+})
 export class WebhooksModule {}

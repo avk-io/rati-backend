@@ -10,6 +10,7 @@ import {
 } from "@nestjs/common";
 import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
+import { UpdateOrderDto } from "./dto/update-order.dto";
 import { CurrentBrand } from "../auth/current-brand.decorator";
 import { requireBrandId } from "../auth/brand-context";
 
@@ -41,9 +42,9 @@ export class OrdersController {
   update(
     @CurrentBrand("id") brandId: string | undefined,
     @Param("id") id: string,
-    @Body() data: Record<string, unknown>,
+    @Body() dto: UpdateOrderDto,
   ) {
-    return this.ordersService.update(requireBrandId(brandId), id, data);
+    return this.ordersService.update(requireBrandId(brandId), id, dto);
   }
 
   @Post(":id/cancel")

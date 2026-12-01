@@ -9,13 +9,16 @@ import {
   Query,
   Res,
 } from "@nestjs/common";
+import { ApiCookieAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { BrandService } from "../brand/brand.service";
 import { assertHttpsUrl, assertPublicWebhookUrl } from "../common/url-safety";
 import { WalletService } from "../wallet/wallet.service";
+import { ADMIN_COOKIE_NAME } from "./admin.constants";
 import { AdminController, AdminRoles, AuditAction } from "./admin.decorators";
 import {
   BrandListQueryDto,
+  BrandStatsQueryDto,
   CreateBrandDto,
   CreatePickupAddressDto,
   LedgerExportQueryDto,
@@ -26,6 +29,8 @@ import {
 import { AdminQueryService } from "./admin-query.service";
 import { CurrentAdmin } from "./admin.types";
 
+@ApiTags("Admin Brands")
+@ApiCookieAuth(ADMIN_COOKIE_NAME)
 @AdminController("brands")
 export class AdminBrandsController {
   constructor(
@@ -38,6 +43,15 @@ export class AdminBrandsController {
   @AdminRoles("admin", "finance")
   list(@Query() query: BrandListQueryDto) {
     return this.queries.listBrands(query);
+  }
+
+  @Get("stats")
+  @AdminRoles("admin", "finance")
+  @ApiOperation({
+    summary: "Per-brand order counts, status breakdown, shipped count, COD total, and last order timestamp",
+  })
+  stats(@Query() query: BrandStatsQueryDto) {
+    return this.queries.getBrandOrderStats(query);
   }
 
   @Post()

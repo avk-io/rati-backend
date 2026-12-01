@@ -1,8 +1,11 @@
-import { Injectable, Logger, BadRequestException } from "@nestjs/common";
+import { Injectable, Logger, BadRequestException, Optional } from "@nestjs/common";
 import * as crypto from "crypto";
 import * as undici from "undici";
 import { PrismaService } from "../prisma/prisma.service";
-import { envInt, isProduction } from "../config/env";
+import { dtdcConfig, envInt, isProduction } from "../config/env";
+import { notifyAdminAlert } from "../common/operational-alert";
+import { CourierPoolService } from "../couriers/courier-pool.service";
+import { WalletService } from "../wallet/wallet.service";
 import { createUndiciAgent, assertPublicAddress } from "./undici-blocker";
 
 export interface WebhookTarget {
@@ -15,7 +18,11 @@ export interface WebhookTarget {
 export class WebhooksService {
   private readonly logger = new Logger(WebhooksService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private wallets?: WalletService,
+    @Optional() private courierPool?: CourierPoolService,
+  ) {}
 
   private assertDeliverableUrl(url: string): void {
     let parsed: URL;
@@ -384,18 +391,95 @@ export class WebhooksService {
     if (!shipment) return { status: "ignored", reason: "Unknown AWB", awb };
 
     const existingScans = Array.isArray(shipment.scans) ? (shipment.scans as any[]) : [];
-    await this.prisma.shipment.update({
-      where: { awb },
-      data: { status, scans: [...existingScans, { status, location, time: timestamp }] },
+    const transitioningToRto = status === "RTO" && shipment.status !== "RTO";
+
+    let rtoDeficitBalancePaise: number | null = null;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.shipment.update({
+        where: { awb },
+        data: { status, scans: [...existingScans, { status, location, time: timestamp }] },
+      });
+
+      const updateData: any = { status };
+      if (status === "Delivered") updateData.deliveredAt = new Date().toISOString().split("T")[0];
+
+      await tx.order.update({
+        where: { id: shipment.orderId },
+        data: updateData,
+      });
+
+      if (transitioningToRto && shipment.rtoAmountPaise && shipment.rtoAmountPaise > 0) {
+        const brandId = shipment.order.brandId;
+        if (brandId && this.wallets) {
+          const wallet = await tx.wallet.findUnique({ where: { brandId } });
+          if (wallet) {
+            const wasDebited = Boolean(
+              await tx.ledgerEntry.findFirst({
+                where: {
+                  walletId: wallet.id,
+                  type: "debit",
+                  OR: [
+                    ...(shipment.awb ? [{ reference: shipment.awb }] : []),
+                    { reason: `Shipping ${shipment.order.orderId}` },
+                  ],
+                },
+                select: { id: true },
+              }),
+            );
+            if (wasDebited) {
+              const debit = await this.wallets.applyInTransaction(tx, wallet.id, {
+                type: "debit",
+                amountPaise: shipment.rtoAmountPaise,
+                reason: `RTO charge for ${shipment.order.orderId} (${shipment.awb})`,
+                reference: shipment.awb,
+                idempotencyKey: `rto:ship:${shipment.id}`,
+                allowNegative: true,
+              });
+              if (debit.balancePaise < 0) {
+                rtoDeficitBalancePaise = debit.balancePaise;
+              }
+            }
+          }
+        }
+
+        if (this.courierPool && !shipment.isDemo) {
+          const cfg = dtdcConfig();
+          const wholesaleRtoPaise = Math.max(
+            1,
+            Math.round(
+              Math.max(1, shipment.rtoAmountPaise - cfg.markupFlatPaise) /
+                (1 + cfg.markupPct / 100),
+            ),
+          );
+          await this.courierPool.applyInTransaction(tx, shipment.provider, {
+            type: "rto_cost",
+            amountPaise: wholesaleRtoPaise,
+            brandChargedPaise: shipment.rtoAmountPaise,
+            shipmentId: shipment.id,
+            reference: shipment.awb,
+            reason: `RTO wholesale cost for ${shipment.order.orderId} (${shipment.awb})`,
+            idempotencyKey: `${shipment.provider}:rto:${shipment.id}`,
+          });
+        }
+      }
     });
 
-    const updateData: any = { status };
-    if (status === "Delivered") updateData.deliveredAt = new Date().toISOString().split("T")[0];
-
-    await this.prisma.order.update({
-      where: { id: shipment.orderId },
-      data: updateData,
-    });
+    if (rtoDeficitBalancePaise !== null) {
+      await notifyAdminAlert(
+        this.logger,
+        "RTO_WALLET_DEFICIT",
+        {
+          brandId: shipment.order.brandId,
+          orderId: shipment.order.orderId,
+          shipmentId: shipment.id,
+          awb,
+          rtoAmountPaise: shipment.rtoAmountPaise,
+          resultingBalancePaise: rtoDeficitBalancePaise,
+        },
+        "warn",
+      );
+    }
 
     if (shipment.order.brandId) {
       const brand = await this.prisma.brand.findUnique({ where: { id: shipment.order.brandId } });

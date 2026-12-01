@@ -1,5 +1,6 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
+import { CronLockService } from "../common/cron-lock.service";
 import { PrismaService } from "../prisma/prisma.service";
 import { envInt } from "../config/env";
 
@@ -7,9 +8,19 @@ import { envInt } from "../config/env";
 export class MaintenanceService {
   private readonly logger = new Logger(MaintenanceService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly cronLock?: CronLockService,
+  ) {}
 
   @Cron(CronExpression.EVERY_HOUR)
+  async scheduledCleanup() {
+    if (this.cronLock) {
+      return this.cronLock.withLock("maintenance:cleanup", 50 * 60_000, () => this.cleanup());
+    }
+    return this.cleanup();
+  }
+
   async cleanup() {
     const now = new Date();
     const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);

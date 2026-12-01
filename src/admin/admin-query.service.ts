@@ -1,18 +1,32 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import {
+  ADMIN_DEFAULT_STATS_RANGE_DAYS,
+  ADMIN_MAX_STATS_RANGE_DAYS,
+  ADMIN_ORDERS_EXPORT_ROW_CAP,
+  SHIPPED_ORDER_STATUSES,
+  type BrandStatsSortField,
+} from "./admin.constants";
 import type {
   AuditLogQueryDto,
   BrandListQueryDto,
+  BrandStatsQueryDto,
   LedgerExportQueryDto,
   LedgerQueryDto,
   NdrListQueryDto,
+  OrderExportQueryDto,
   OrderListQueryDto,
+  OverviewQueryDto,
   ReturnListQueryDto,
   ShipmentListQueryDto,
   WalletListQueryDto,
   WebhookDeliveryQueryDto,
 } from "./admin.dto";
-import { CURSOR_ORDER, cursorWhere, pageResult } from "./pagination";
+import { CURSOR_ORDER, cursorWhere, encodeCursor, pageResult } from "./pagination";
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const EXPORT_BATCH_SIZE = 500;
 
 function dayStart(value: string): Date {
   return new Date(value);
@@ -24,6 +38,64 @@ function dayEnd(value: string): Date {
     return new Date(`${value}T23:59:59.999Z`);
   }
   return new Date(value);
+}
+
+function resolveDateRange(
+  from?: string,
+  to?: string,
+  defaultDays = ADMIN_DEFAULT_STATS_RANGE_DAYS,
+  maxDays = ADMIN_MAX_STATS_RANGE_DAYS,
+): { fromDate: Date; toDate: Date } {
+  const toDate = to ? dayEnd(to) : new Date();
+  const fromDate = from
+    ? dayStart(from)
+    : new Date(toDate.getTime() - defaultDays * MS_PER_DAY);
+
+  if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toDate.getTime())) {
+    throw new BadRequestException("Invalid date range");
+  }
+  if (fromDate.getTime() > toDate.getTime()) {
+    throw new BadRequestException("from must be before or equal to to");
+  }
+  if (toDate.getTime() - fromDate.getTime() > maxDays * MS_PER_DAY) {
+    throw new BadRequestException(`Date range cannot exceed ${maxDays} days`);
+  }
+  return { fromDate, toDate };
+}
+
+function paiseFromRupees(value: unknown): number {
+  return Math.round(Number(value || 0) * 100);
+}
+
+const BRAND_STATS_ORDER_SQL: Record<BrandStatsSortField, Record<"asc" | "desc", Prisma.Sql>> = {
+  shippedCount: {
+    asc: Prisma.sql`"shippedCount" ASC, b.name ASC, b.id ASC`,
+    desc: Prisma.sql`"shippedCount" DESC, b.name ASC, b.id ASC`,
+  },
+  totalOrders: {
+    asc: Prisma.sql`"totalOrders" ASC, b.name ASC, b.id ASC`,
+    desc: Prisma.sql`"totalOrders" DESC, b.name ASC, b.id ASC`,
+  },
+  codAmountPaise: {
+    asc: Prisma.sql`"codAmountPaise" ASC, b.name ASC, b.id ASC`,
+    desc: Prisma.sql`"codAmountPaise" DESC, b.name ASC, b.id ASC`,
+  },
+  lastOrderAt: {
+    asc: Prisma.sql`"lastOrderAt" ASC NULLS LAST, b.name ASC, b.id ASC`,
+    desc: Prisma.sql`"lastOrderAt" DESC NULLS LAST, b.name ASC, b.id ASC`,
+  },
+  name: {
+    asc: Prisma.sql`LOWER(b.name) ASC, b.id ASC`,
+    desc: Prisma.sql`LOWER(b.name) DESC, b.id ASC`,
+  },
+};
+
+export interface OrderTimelineEntry {
+  type: "status" | "scan";
+  status: string;
+  location: string | null;
+  timestamp: string | null;
+  source: "order" | "shipment" | "courier" | "ndr" | "return";
 }
 
 export function csvCell(value: unknown): string {
@@ -52,12 +124,13 @@ function csvRow(values: unknown[]): string {
 export class AdminQueryService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async overview() {
+  async overview(query?: OverviewQueryDto) {
     const now = new Date();
     const today = new Date(now);
     today.setUTCHours(0, 0, 0, 0);
-    const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const weekAgo = new Date(now.getTime() - 7 * MS_PER_DAY);
+    const dayAgo = new Date(now.getTime() - MS_PER_DAY);
+    const { fromDate, toDate } = resolveDateRange(query?.from, query?.to);
 
     const [
       brandStatus,
@@ -66,6 +139,7 @@ export class AdminQueryService {
       orderToday,
       orderWeek,
       orderStatus,
+      ordersByBrand,
       walletSum,
       failedWebhooks,
       auditLastDay,
@@ -77,6 +151,24 @@ export class AdminQueryService {
       this.prisma.order.count({ where: { createdAt: { gte: today } } }),
       this.prisma.order.count({ where: { createdAt: { gte: weekAgo } } }),
       this.prisma.order.groupBy({ by: ["status"], _count: { _all: true } }),
+      this.prisma.$queryRaw<
+        Array<{ brandId: string; brandName: string; orderCount: number; shippedCount: number }>
+      >`
+        SELECT
+          b.id AS "brandId",
+          b.name AS "brandName",
+          COUNT(o.id)::int AS "orderCount",
+          COUNT(*) FILTER (
+            WHERE o.status IN (${Prisma.join([...SHIPPED_ORDER_STATUSES])})
+          )::int AS "shippedCount"
+        FROM "Order" o
+        INNER JOIN "Brand" b ON b.id = o."brandId"
+        WHERE o."createdAt" >= ${fromDate}
+          AND o."createdAt" <= ${toDate}
+        GROUP BY b.id, b.name
+        ORDER BY "orderCount" DESC, b.name ASC
+        LIMIT 10
+      `,
       this.prisma.wallet.aggregate({ _sum: { balancePaise: true } }),
       this.prisma.webhookDelivery.count({
         where: { errorMessage: { not: null }, createdAt: { gte: dayAgo } },
@@ -105,6 +197,16 @@ export class AdminQueryService {
           .sort((a, b) => b.count - a.count)
           .slice(0, 12),
       },
+      ordersByBrand: ordersByBrand.map((row) => ({
+        brandId: row.brandId,
+        brandName: row.brandName,
+        orderCount: Number(row.orderCount),
+        shippedCount: Number(row.shippedCount),
+      })),
+      ordersByBrandRange: {
+        from: fromDate.toISOString(),
+        to: toDate.toISOString(),
+      },
       wallets: {
         totalBalancePaise: walletSum._sum.balancePaise ?? 0,
       },
@@ -118,6 +220,102 @@ export class AdminQueryService {
         active: activeAdmins,
       },
       generatedAt: now.toISOString(),
+    };
+  }
+
+  /**
+   * Per-brand order stats computed in one grouped SQL query.
+   * shippedCount includes: Pickup Scheduled, In Transit, Out for Delivery, Delivered, NDR, RTO.
+   */
+  async getBrandOrderStats(query: BrandStatsQueryDto) {
+    const { fromDate, toDate } = resolveDateRange(query.from, query.to);
+    const sortBy = query.sortBy ?? "shippedCount";
+    const sortDir = query.sortDir ?? "desc";
+    const orderSql = BRAND_STATS_ORDER_SQL[sortBy][sortDir];
+
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        brandId: string;
+        name: string;
+        status: string;
+        totalOrders: number;
+        newCount: number;
+        readyToShipCount: number;
+        pickupScheduledCount: number;
+        inTransitCount: number;
+        outForDeliveryCount: number;
+        deliveredCount: number;
+        ndrCount: number;
+        rtoCount: number;
+        cancelledCount: number;
+        shippedCount: number;
+        codAmountPaise: bigint;
+        lastOrderAt: Date | null;
+      }>
+    >`
+      SELECT
+        b.id AS "brandId",
+        b.name AS "name",
+        b.status AS "status",
+        COUNT(o.id)::int AS "totalOrders",
+        COUNT(*) FILTER (WHERE o.status = 'New')::int AS "newCount",
+        COUNT(*) FILTER (WHERE o.status = 'Ready to Ship')::int AS "readyToShipCount",
+        COUNT(*) FILTER (WHERE o.status = 'Pickup Scheduled')::int AS "pickupScheduledCount",
+        COUNT(*) FILTER (WHERE o.status = 'In Transit')::int AS "inTransitCount",
+        COUNT(*) FILTER (WHERE o.status = 'Out for Delivery')::int AS "outForDeliveryCount",
+        COUNT(*) FILTER (WHERE o.status = 'Delivered')::int AS "deliveredCount",
+        COUNT(*) FILTER (WHERE o.status = 'NDR')::int AS "ndrCount",
+        COUNT(*) FILTER (WHERE o.status = 'RTO')::int AS "rtoCount",
+        COUNT(*) FILTER (WHERE o.status = 'Cancelled')::int AS "cancelledCount",
+        COUNT(*) FILTER (
+          WHERE o.status IN (${Prisma.join([...SHIPPED_ORDER_STATUSES])})
+        )::int AS "shippedCount",
+        COALESCE(
+          SUM(
+            CASE
+              WHEN o."paymentMode" = 'cod'
+              THEN ROUND((COALESCE(o."codAmount", o.amount, 0) * 100)::numeric)
+              ELSE 0
+            END
+          ),
+          0
+        )::bigint AS "codAmountPaise",
+        MAX(o."createdAt") AS "lastOrderAt"
+      FROM "Brand" b
+      LEFT JOIN "Order" o
+        ON o."brandId" = b.id
+        AND o."createdAt" >= ${fromDate}
+        AND o."createdAt" <= ${toDate}
+      GROUP BY b.id, b.name, b.status
+      ORDER BY ${orderSql}
+    `;
+
+    return {
+      data: rows.map((row) => ({
+        brandId: row.brandId,
+        name: row.name,
+        status: row.status,
+        totalOrders: Number(row.totalOrders),
+        statusCounts: {
+          New: Number(row.newCount),
+          "Ready to Ship": Number(row.readyToShipCount),
+          "Pickup Scheduled": Number(row.pickupScheduledCount),
+          "In Transit": Number(row.inTransitCount),
+          "Out for Delivery": Number(row.outForDeliveryCount),
+          Delivered: Number(row.deliveredCount),
+          NDR: Number(row.ndrCount),
+          RTO: Number(row.rtoCount),
+          Cancelled: Number(row.cancelledCount),
+        },
+        shippedCount: Number(row.shippedCount),
+        codAmountPaise: Number(row.codAmountPaise),
+        lastOrderAt: row.lastOrderAt ? new Date(row.lastOrderAt).toISOString() : null,
+      })),
+      range: {
+        from: fromDate.toISOString(),
+        to: toDate.toISOString(),
+      },
+      shippedStatuses: [...SHIPPED_ORDER_STATUSES],
     };
   }
 
@@ -302,31 +500,72 @@ export class AdminQueryService {
     };
   }
 
-  async listOrders(query: OrderListQueryDto) {
-    const limit = query.limit ?? 25;
-    const where: Record<string, unknown> = {};
-    if (query.status) where.status = query.status;
-    if (query.brandId) where.brandId = query.brandId;
-    if (query.paymentMode) where.paymentMode = query.paymentMode;
-    if (query.source) where.source = query.source;
-    if (query.q) {
-      const q = query.q.trim();
-      where.OR = [
-        { orderId: { contains: q, mode: "insensitive" } },
-        { customerName: { contains: q, mode: "insensitive" } },
-        { customerPhone: { contains: q } },
-        { awb: { contains: q, mode: "insensitive" } },
-      ];
+  buildOrderFilter(query: OrderExportQueryDto): {
+    where: Prisma.OrderWhereInput;
+    filters: Record<string, string>;
+  } {
+    const where: Prisma.OrderWhereInput = {};
+    const filters: Record<string, string> = {};
+
+    if (query.status) {
+      where.status = query.status;
+      filters.status = query.status;
     }
-    if (query.from || query.to) {
-      where.createdAt = {
-        ...(query.from ? { gte: dayStart(query.from) } : {}),
-        ...(query.to ? { lte: dayEnd(query.to) } : {}),
-      };
+    if (query.brandId) {
+      where.brandId = query.brandId;
+      filters.brandId = query.brandId;
+    }
+    if (query.paymentMode) {
+      where.paymentMode = query.paymentMode;
+      filters.paymentMode = query.paymentMode;
+    }
+    if (query.source) {
+      where.source = query.source;
+      filters.source = query.source;
     }
 
+    const effectiveSearch = (query.search ?? query.q)?.trim();
+    if (effectiveSearch) {
+      filters.search = effectiveSearch;
+      where.OR = [
+        { orderId: { contains: effectiveSearch, mode: "insensitive" } },
+        { customerName: { contains: effectiveSearch, mode: "insensitive" } },
+        { customerPhone: { contains: effectiveSearch } },
+        { awb: { contains: effectiveSearch, mode: "insensitive" } },
+      ];
+    }
+
+    const effectiveFrom = query.dateFrom ?? query.from;
+    const effectiveTo = query.dateTo ?? query.to;
+    if (effectiveFrom || effectiveTo) {
+      const fromDate = effectiveFrom ? dayStart(effectiveFrom) : undefined;
+      const toDate = effectiveTo ? dayEnd(effectiveTo) : undefined;
+      if (
+        (fromDate && Number.isNaN(fromDate.getTime())) ||
+        (toDate && Number.isNaN(toDate.getTime()))
+      ) {
+        throw new BadRequestException("Invalid date range");
+      }
+      if (fromDate && toDate && fromDate.getTime() > toDate.getTime()) {
+        throw new BadRequestException("dateFrom must be before or equal to dateTo");
+      }
+      where.createdAt = {
+        ...(fromDate ? { gte: fromDate } : {}),
+        ...(toDate ? { lte: toDate } : {}),
+      };
+      if (effectiveFrom) filters.dateFrom = effectiveFrom;
+      if (effectiveTo) filters.dateTo = effectiveTo;
+    }
+
+    return { where, filters };
+  }
+
+  async listOrders(query: OrderListQueryDto) {
+    const limit = query.limit ?? 25;
+    const { where } = this.buildOrderFilter(query);
+
     const rows = await this.prisma.order.findMany({
-      where: { AND: [where, cursorWhere(query.cursor)] },
+      where: { AND: [where, cursorWhere(query.cursor) as Prisma.OrderWhereInput] },
       include: { brand: { select: { id: true, name: true } } },
       orderBy: CURSOR_ORDER,
       take: limit + 1,
@@ -344,11 +583,11 @@ export class AdminQueryService {
         city: order.city,
         state: order.state,
         pincode: order.pincode,
-        amountPaise: Math.round(Number(order.amount) * 100),
+        amountPaise: paiseFromRupees(order.amount),
         codAmountPaise:
           order.codAmount === null || order.codAmount === undefined
             ? null
-            : Math.round(Number(order.codAmount) * 100),
+            : paiseFromRupees(order.codAmount),
         paymentMode: order.paymentMode,
         status: order.status,
         courier: order.courier,
@@ -367,9 +606,223 @@ export class AdminQueryService {
     };
   }
 
+  async streamOrdersCsv(
+    query: OrderExportQueryDto,
+    writeChunk: (chunk: string) => Promise<void>,
+    rowCap = ADMIN_ORDERS_EXPORT_ROW_CAP,
+  ): Promise<{ rowCount: number; capped: boolean; filters: Record<string, string> }> {
+    const { where, filters } = this.buildOrderFilter(query);
+
+    await writeChunk(
+      csvRow([
+        "id",
+        "orderId",
+        "createdAt",
+        "brandId",
+        "brandName",
+        "customerName",
+        "customerPhone",
+        "city",
+        "state",
+        "pincode",
+        "paymentMode",
+        "amountPaise",
+        "codAmountPaise",
+        "status",
+        "courier",
+        "awb",
+        "source",
+      ]) + "\r\n",
+    );
+
+    let cursor: string | undefined;
+    let rowCount = 0;
+    let capped = false;
+
+    while (rowCount < rowCap) {
+      const remaining = rowCap - rowCount;
+      const take = Math.min(EXPORT_BATCH_SIZE, remaining) + 1;
+      const rows = await this.prisma.order.findMany({
+        where: { AND: [where, cursorWhere(cursor) as Prisma.OrderWhereInput] },
+        include: { brand: { select: { name: true } } },
+        orderBy: CURSOR_ORDER,
+        take,
+      });
+
+      const hasMore = rows.length > Math.min(EXPORT_BATCH_SIZE, remaining);
+      const batch = hasMore ? rows.slice(0, Math.min(EXPORT_BATCH_SIZE, remaining)) : rows;
+      if (batch.length === 0) break;
+
+      const chunk = batch
+        .map((order) =>
+          csvRow([
+            order.id,
+            order.orderId,
+            order.createdAt.toISOString(),
+            order.brandId ?? "",
+            order.brand?.name ?? "",
+            order.customerName,
+            order.customerPhone,
+            order.city,
+            order.state,
+            order.pincode,
+            order.paymentMode,
+            paiseFromRupees(order.amount),
+            order.codAmount === null || order.codAmount === undefined
+              ? ""
+              : paiseFromRupees(order.codAmount),
+            order.status,
+            order.courier,
+            order.awb ?? "",
+            order.source,
+          ]),
+        )
+        .join("\r\n");
+
+      await writeChunk(chunk + "\r\n");
+      rowCount += batch.length;
+
+      if (!hasMore) break;
+      if (rowCount >= rowCap) {
+        capped = true;
+        break;
+      }
+      cursor = encodeCursor(batch[batch.length - 1]);
+    }
+
+    return { rowCount, capped, filters };
+  }
+
+  private buildOrderTimeline(order: {
+    status: string;
+    createdAt: Date;
+    updatedAt: Date;
+    shippedAt: string | null;
+    deliveredAt: string | null;
+    shipment: {
+      createdAt: Date;
+      cancelledAt: Date | null;
+      scans: unknown;
+    } | null;
+    ndrCase: { createdAt: Date; reason: string } | null;
+    returnCase: { createdAt: Date } | null;
+  }): OrderTimelineEntry[] {
+    const entries: OrderTimelineEntry[] = [];
+    const seen = new Set<string>();
+
+    const pushEntry = (entry: OrderTimelineEntry) => {
+      const key = `${entry.type}:${entry.status}:${entry.timestamp ?? ""}:${entry.location ?? ""}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push(entry);
+    };
+
+    pushEntry({
+      type: "status",
+      status: "New",
+      location: null,
+      timestamp: order.createdAt.toISOString(),
+      source: "order",
+    });
+
+    if (order.shipment) {
+      pushEntry({
+        type: "status",
+        status: "Pickup Scheduled",
+        location: null,
+        timestamp: order.shipment.createdAt.toISOString(),
+        source: "shipment",
+      });
+
+      const rawScans = Array.isArray(order.shipment.scans) ? order.shipment.scans : [];
+      const textOrNull = (value: unknown): string | null =>
+        typeof value === "string" ? value : typeof value === "number" ? String(value) : null;
+
+      for (const scan of rawScans) {
+        if (!scan || typeof scan !== "object") continue;
+        const item = scan as Record<string, unknown>;
+        const status = textOrNull(item.status) ?? "";
+        if (!status) continue;
+        pushEntry({
+          type: "scan",
+          status,
+          location: textOrNull(item.location),
+          timestamp: textOrNull(item.time) ?? textOrNull(item.timestamp),
+          source: "courier",
+        });
+      }
+
+      if (order.shipment.cancelledAt) {
+        pushEntry({
+          type: "status",
+          status: "Cancelled",
+          location: null,
+          timestamp: order.shipment.cancelledAt.toISOString(),
+          source: "shipment",
+        });
+      }
+    }
+
+    if (order.shippedAt) {
+      pushEntry({
+        type: "status",
+        status: "In Transit",
+        location: null,
+        timestamp: order.shippedAt,
+        source: "order",
+      });
+    }
+    if (order.ndrCase) {
+      pushEntry({
+        type: "status",
+        status: "NDR",
+        location: order.ndrCase.reason || null,
+        timestamp: order.ndrCase.createdAt.toISOString(),
+        source: "ndr",
+      });
+    }
+    if (order.returnCase) {
+      pushEntry({
+        type: "status",
+        status: "RTO",
+        location: null,
+        timestamp: order.returnCase.createdAt.toISOString(),
+        source: "return",
+      });
+    }
+    if (order.deliveredAt) {
+      pushEntry({
+        type: "status",
+        status: "Delivered",
+        location: null,
+        timestamp: order.deliveredAt,
+        source: "order",
+      });
+    }
+
+    if (!entries.some((entry) => entry.status === order.status)) {
+      pushEntry({
+        type: "status",
+        status: order.status,
+        location: null,
+        timestamp: order.updatedAt.toISOString(),
+        source: "order",
+      });
+    }
+
+    return entries.sort((a, b) => {
+      const ta = a.timestamp ? Date.parse(a.timestamp) : Number.NaN;
+      const tb = b.timestamp ? Date.parse(b.timestamp) : Number.NaN;
+      if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
+      if (Number.isNaN(ta)) return 1;
+      if (Number.isNaN(tb)) return -1;
+      return ta - tb;
+    });
+  }
+
   async getOrder(orderId: string) {
-    const order = await this.prisma.order.findUnique({
-      where: { id: orderId },
+    const order = await this.prisma.order.findFirst({
+      where: { OR: [{ id: orderId }, { orderId }] },
       include: {
         brand: { select: { id: true, name: true, status: true } },
         shipment: true,
@@ -383,6 +836,19 @@ export class AdminQueryService {
       id: order.id,
       orderId: order.orderId,
       brand: order.brand,
+      customer: {
+        name: order.customerName,
+        phone: order.customerPhone,
+        email: order.customerEmail,
+      },
+      deliveryAddress: {
+        house: order.addressHouse,
+        landmark: order.addressLandmark,
+        city: order.city,
+        state: order.state,
+        pincode: order.pincode,
+        type: order.addressType,
+      },
       customerName: order.customerName,
       customerPhone: order.customerPhone,
       customerEmail: order.customerEmail,
@@ -393,11 +859,11 @@ export class AdminQueryService {
       addressLandmark: order.addressLandmark,
       addressType: order.addressType,
       items: order.items,
-      amountPaise: Math.round(Number(order.amount) * 100),
+      amountPaise: paiseFromRupees(order.amount),
       codAmountPaise:
         order.codAmount === null || order.codAmount === undefined
           ? null
-          : Math.round(Number(order.codAmount) * 100),
+          : paiseFromRupees(order.codAmount),
       paymentMode: order.paymentMode,
       status: order.status,
       courier: order.courier,
@@ -413,7 +879,23 @@ export class AdminQueryService {
       source: order.source,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
-      shipment: order.shipment,
+      shipment: order.shipment
+        ? {
+            id: order.shipment.id,
+            courier: order.shipment.courier,
+            provider: order.shipment.provider,
+            service: order.shipment.service,
+            awb: order.shipment.awb,
+            pickupDate: order.shipment.pickupDate,
+            expectedDelivery: order.shipment.expectedDelivery,
+            status: order.shipment.status,
+            isDemo: order.shipment.isDemo,
+            scans: order.shipment.scans,
+            createdAt: order.shipment.createdAt,
+            updatedAt: order.shipment.updatedAt,
+          }
+        : null,
+      statusTimeline: this.buildOrderTimeline(order),
       ndrCase: order.ndrCase,
       returnCase: order.returnCase,
     };

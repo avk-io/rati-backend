@@ -2,7 +2,7 @@ import { Injectable } from "@nestjs/common";
 
 import type { CourierAdapter } from "./adapter";
 import { BlueDartDemoAdapter } from "./bluedart.adapter";
-import { DtdcDemoAdapter } from "./dtdc.adapter";
+import { DtdcAdapter } from "./dtdc.adapter";
 
 /**
  * Single place that knows which couriers exist.
@@ -14,7 +14,7 @@ import { DtdcDemoAdapter } from "./dtdc.adapter";
 export class CourierRegistry {
   private readonly adapters: Map<string, CourierAdapter>;
 
-  constructor(bluedart: BlueDartDemoAdapter, dtdc: DtdcDemoAdapter) {
+  constructor(bluedart: BlueDartDemoAdapter, dtdc: DtdcAdapter) {
     const list: CourierAdapter[] = [bluedart, dtdc];
     this.adapters = new Map(list.map((adapter) => [adapter.id, adapter]));
   }

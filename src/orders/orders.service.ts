@@ -4,22 +4,14 @@ import {
   BadRequestException,
   ConflictException,
   Logger,
+  Optional,
 } from "@nestjs/common";
+import { CourierPoolService } from "../couriers/courier-pool.service";
 import { PrismaService } from "../prisma/prisma.service";
+import { WalletService } from "../wallet/wallet.service";
 import { WebhooksService } from "../webhooks/webhooks.service";
 import { ShippingService } from "../couriers/shipping.service";
-
-const ORDER_STATUSES = [
-  "New",
-  "Ready to Ship",
-  "Pickup Scheduled",
-  "In Transit",
-  "Out for Delivery",
-  "Delivered",
-  "NDR",
-  "RTO",
-  "Cancelled",
-] as const;
+import type { UpdateOrderDto } from "./dto/update-order.dto";
 
 function generateOrderId(): string {
   return `RATI-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -33,6 +25,8 @@ export class OrdersService {
     private prisma: PrismaService,
     private webhooksService: WebhooksService,
     private shipping: ShippingService,
+    @Optional() private wallets?: WalletService,
+    @Optional() private courierPool?: CourierPoolService,
   ) {}
 
   async findAll(brandId: string, status?: string, limit = 200, offset = 0) {
@@ -164,17 +158,28 @@ export class OrdersService {
   }
 
   /**
-   * Patch only operational fields. Amounts, line items, customer identity and
-   * tenant ownership are immutable through this endpoint.
+   * Patch only pre-shipment operational fields. Status may only toggle between
+   * "New" and "Ready to Ship" before a shipment exists; amounts, line items,
+   * post-booking statuses, and tenant ownership are immutable here.
    */
-  async update(brandId: string, orderId: string, data: any) {
-    const order = await this.prisma.order.findFirst({ where: { orderId, brandId } });
+  async update(brandId: string, orderId: string, data: UpdateOrderDto) {
+    const order = await this.prisma.order.findFirst({
+      where: { orderId, brandId },
+      include: { shipment: true },
+    });
     if (!order) throw new NotFoundException(`Order ${orderId} not found`);
 
     const patch: Record<string, unknown> = {};
     if (data.status !== undefined) {
-      if (!ORDER_STATUSES.includes(data.status)) {
-        throw new BadRequestException(`Invalid status. Allowed: ${ORDER_STATUSES.join(", ")}`);
+      if (!["New", "Ready to Ship"].includes(data.status)) {
+        throw new BadRequestException(
+          "Brand updates may only set status to New or Ready to Ship; use /cancel or courier tracking for other transitions",
+        );
+      }
+      if (order.shipment || !["New", "Ready to Ship"].includes(order.status)) {
+        throw new BadRequestException(
+          `Cannot change order status from ${order.status} via PATCH`,
+        );
       }
       patch.status = data.status;
     }
@@ -204,6 +209,17 @@ export class OrdersService {
       throw new BadRequestException(`A ${order.status} order cannot be cancelled`);
     }
 
+    const activeAttempt = await this.prisma.bookingAttempt?.findFirst?.({
+      where: { orderId: order.id, state: { in: ["pending", "unknown"] } },
+    });
+    if (activeAttempt) {
+      throw new ConflictException(
+        activeAttempt.state === "pending"
+          ? "Cannot cancel while a courier booking is in progress"
+          : "Cannot cancel while a previous booking attempt is pending reconciliation",
+      );
+    }
+
     // Cancellation is only possible before pickup. Once the parcel is moving,
     // the courier owns it and the answer is an RTO, not a cancel.
     if (
@@ -218,23 +234,104 @@ export class OrdersService {
     // Ask the courier first; if it refuses, nothing local changes.
     await this.shipping.cancelBooking(order);
 
+    let alreadyCancelled = false;
     await this.prisma.$transaction(async (tx) => {
-      if (order.shipment) {
+      await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${order.id} FOR UPDATE`;
+      const lockedOrder = await tx.order.findUnique?.({
+        where: { id: order.id },
+        include: { shipment: true },
+      });
+      const currentOrder = lockedOrder ?? order;
+
+      if (currentOrder.status === "Cancelled") {
+        alreadyCancelled = true;
+        return;
+      }
+      if (["Delivered", "RTO"].includes(currentOrder.status)) {
+        throw new BadRequestException(`A ${currentOrder.status} order cannot be cancelled`);
+      }
+
+      const concurrentAttempt = await tx.bookingAttempt?.findFirst?.({
+        where: { orderId: currentOrder.id, state: { in: ["pending", "unknown"] } },
+      });
+      if (concurrentAttempt) {
+        throw new ConflictException(
+          "Cannot cancel while a courier booking is in progress or pending reconciliation",
+        );
+      }
+
+      if (!order.shipment && currentOrder.shipment) {
+        throw new ConflictException("A shipment was just booked for this order; please retry");
+      }
+
+      if (currentOrder.shipment) {
+        if (
+          ["In Transit", "Out for Delivery", "NDR", "Delivered", "RTO"].includes(
+            currentOrder.shipment.status,
+          )
+        ) {
+          throw new BadRequestException(
+            `Cannot cancel after pickup. This shipment is ${currentOrder.shipment.status}.`,
+          );
+        }
+
         await tx.shipment.update({
-          where: { id: order.shipment.id },
+          where: { id: currentOrder.shipment.id },
           data: {
             status: "Cancelled",
             cancelledAt: new Date(),
             cancelReason: "Cancelled from the Rati dashboard",
           },
         });
+
+        const quotedAmountPaise = currentOrder.shipment.quotedAmountPaise ?? 0;
+        if (quotedAmountPaise > 0 && this.wallets) {
+          const wallet = await tx.wallet.findUnique({ where: { brandId } });
+          if (wallet) {
+            const debitEntry = await tx.ledgerEntry.findFirst({
+              where: {
+                walletId: wallet.id,
+                type: "debit",
+                OR: [
+                  ...(currentOrder.shipment.awb ? [{ reference: currentOrder.shipment.awb }] : []),
+                  { reason: `Shipping ${currentOrder.orderId}` },
+                ],
+              },
+              select: { id: true },
+            });
+
+            if (debitEntry) {
+              await this.wallets.applyInTransaction(tx, wallet.id, {
+                type: "refund",
+                amountPaise: quotedAmountPaise,
+                reason: `Refund for cancelled order ${currentOrder.orderId}`,
+                reference: currentOrder.shipment.awb,
+                idempotencyKey: `refund:ship:${currentOrder.shipment.id}`,
+              });
+            }
+          }
+        }
+
+        const wholesaleCostPaise = currentOrder.shipment.wholesaleCostPaise ?? 0;
+        if (!currentOrder.shipment.isDemo && wholesaleCostPaise > 0 && this.courierPool) {
+          await this.courierPool.applyInTransaction(tx, currentOrder.shipment.provider, {
+            type: "shipment_refund",
+            amountPaise: wholesaleCostPaise,
+            shipmentId: currentOrder.shipment.id,
+            reference: currentOrder.shipment.awb,
+            reason: `Wholesale refund for cancelled order ${currentOrder.orderId}`,
+            idempotencyKey: `${currentOrder.shipment.provider}:refund:${currentOrder.shipment.id}`,
+          });
+        }
       }
 
-      await tx.order.update({ where: { id: order.id }, data: { status: "Cancelled" } });
+      await tx.order.update({ where: { id: currentOrder.id }, data: { status: "Cancelled" } });
     });
 
     const updated = await this.prisma.order.findUnique({ where: { id: order.id } });
-    await this.notifyBrand(brandId, "order.cancelled", toFrontend(updated));
+    if (!alreadyCancelled) {
+      await this.notifyBrand(brandId, "order.cancelled", toFrontend(updated));
+    }
     return toFrontend(updated);
   }
 

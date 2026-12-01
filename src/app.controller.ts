@@ -1,4 +1,5 @@
 import { Controller, Get, Header, ServiceUnavailableException } from "@nestjs/common";
+import { SkipThrottle } from "@nestjs/throttler";
 import { PrismaService } from "./prisma/prisma.service";
 
 const CHECKOUT_SCRIPT = `/**
@@ -133,11 +134,13 @@ export class AppController {
   }
 
   @Get("health")
+  @SkipThrottle()
   getHealth() {
     return { status: "ok", uptime: Math.round(process.uptime()) };
   }
 
   @Get("health/ready")
+  @SkipThrottle()
   async getReady() {
     try {
       await this.prisma.$queryRaw`SELECT 1`;

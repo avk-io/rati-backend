@@ -16,10 +16,6 @@ export class AdminAuditService {
   constructor(private readonly prisma: PrismaService) {}
 
   clientIp(request: AdminRequest): string | null {
-    const forwarded = request.headers["x-forwarded-for"];
-    if (typeof forwarded === "string" && forwarded.length > 0) {
-      return forwarded.split(",")[0].trim().slice(0, 100);
-    }
     return (request.ip || request.socket?.remoteAddress || "").slice(0, 100) || null;
   }
 

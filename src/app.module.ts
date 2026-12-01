@@ -4,6 +4,8 @@ import { validateEnv } from "./config/env";
 import { RequestIdMiddleware } from "./common/request-id.middleware";
 import { RequestLoggerMiddleware } from "./common/request-logger.middleware";
 import { ScheduleModule } from "@nestjs/schedule";
+import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler";
+import { CacheModule } from "@nestjs/cache-manager";
 import { APP_GUARD } from "@nestjs/core";
 import { PrismaModule } from "./prisma/prisma.module";
 import { AuthModule } from "./auth/auth.module";
@@ -32,6 +34,7 @@ import { AppService } from "./app.service";
   imports: [
     ConfigModule.forRoot({ isGlobal: true, validate: validateEnv }),
     ScheduleModule.forRoot(),
+    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
     PrismaModule,
     AuthModule,
     OrdersModule,
@@ -50,9 +53,14 @@ import { AppService } from "./app.service";
     CouriersModule,
     MaintenanceModule,
     AdminModule,
+    CacheModule.register({ ttl: 300, max: 100 }),
   ],
   controllers: [AppController],
-  providers: [AppService, { provide: APP_GUARD, useClass: ApiKeyGuard }],
+  providers: [
+    AppService,
+    { provide: APP_GUARD, useClass: ApiKeyGuard },
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+  ],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {

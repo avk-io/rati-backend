@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
+import type { UpdateReturnDto } from "./dto/update-return.dto";
 
 function toFrontend(r: any) {
   return {
@@ -26,7 +27,7 @@ export class ReturnsService {
     return cases.map(toFrontend);
   }
 
-  async update(brandId: string, id: string, data: any) {
+  async update(brandId: string, id: string, data: UpdateReturnDto) {
     const existing = await this.prisma.returnCase.findFirst({
       where: { id, order: { brandId } },
     });
@@ -41,13 +42,6 @@ export class ReturnsService {
     }
     if (data.expectedReturnDate !== undefined) {
       patch.expectedReturnDate = String(data.expectedReturnDate).slice(0, 40);
-    }
-    if (data.rtoCharge !== undefined) {
-      const charge = Number(data.rtoCharge);
-      if (!Number.isFinite(charge) || charge < 0) {
-        throw new BadRequestException("rtoCharge must be zero or greater");
-      }
-      patch.rtoCharge = charge;
     }
 
     if (Object.keys(patch).length === 0) {

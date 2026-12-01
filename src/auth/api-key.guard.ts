@@ -56,6 +56,10 @@ export function isPublicRoute(path: string, method: string): boolean {
   // secret inside the controller (X-Tracking-Secret).
   if (upperMethod === "POST" && cleanPath === "/webhooks/tracking") return true;
 
+  // Razorpay webhooks authenticate via HMAC-SHA256 of raw HTTP body bytes
+  // (X-Razorpay-Signature) inside the controller.
+  if (upperMethod === "POST" && cleanPath === "/webhooks/razorpay") return true;
+
   return false;
 }
 

@@ -14,6 +14,11 @@ describe("WalletService", () => {
         create: vi.fn(),
         update: vi.fn(),
       },
+      walletHold: {
+        findUnique: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
+      },
       ledgerEntry: {
         findUnique: vi.fn(),
         findMany: vi.fn(),
@@ -162,5 +167,124 @@ describe("WalletService", () => {
         type: "adjustment_credit",
       }),
     });
+  });
+
+  it("reserves, captures, and releases wallet holds while protecting heldPaise from concurrent debits", async () => {
+    mockPrisma.wallet.findUnique.mockResolvedValue({
+      id: "w-1",
+      balancePaise: 10_000,
+      heldPaise: 4_000,
+    });
+    mockPrisma.walletHold.findUnique.mockResolvedValue(null);
+    mockPrisma.walletHold.create.mockResolvedValue({
+      id: "hold-1",
+      walletId: "w-1",
+      bookingAttemptId: "attempt-1",
+      amountPaise: 5_000,
+      status: "active",
+    });
+
+    const created = await service.createHoldInTransaction(mockPrisma, "w-1", {
+      bookingAttemptId: "attempt-1",
+      amountPaise: 5_000,
+      expiresAt: new Date("2026-12-01T12:30:00Z"),
+    });
+    expect(created.heldPaise).toBe(9_000);
+    expect(created.spendablePaise).toBe(1_000);
+
+    // A second concurrent hold exceeding spendable balance fails
+    mockPrisma.wallet.findUnique.mockResolvedValue({
+      id: "w-1",
+      balancePaise: 10_000,
+      heldPaise: 9_000,
+    });
+    await expect(
+      service.createHoldInTransaction(mockPrisma, "w-1", {
+        bookingAttemptId: "attempt-2",
+        amountPaise: 2_000,
+        expiresAt: new Date("2026-12-01T12:30:00Z"),
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Capturing decrements heldPaise
+    mockPrisma.walletHold.findUnique.mockResolvedValue({
+      id: "hold-1",
+      walletId: "w-1",
+      bookingAttemptId: "attempt-1",
+      amountPaise: 5_000,
+      status: "active",
+    });
+    mockPrisma.walletHold.update.mockResolvedValue({
+      id: "hold-1",
+      status: "captured",
+      amountPaise: 5_000,
+    });
+    await service.captureHoldInTransaction(mockPrisma, "attempt-1");
+    expect(mockPrisma.wallet.update).toHaveBeenCalledWith({
+      where: { id: "w-1" },
+      data: { heldPaise: 4_000 },
+    });
+
+    // Releasing decrements heldPaise
+    mockPrisma.walletHold.update.mockResolvedValue({
+      id: "hold-1",
+      status: "released",
+      amountPaise: 5_000,
+    });
+    await service.releaseHoldInTransaction(mockPrisma, "attempt-1");
+    expect(mockPrisma.walletHold.update).toHaveBeenCalledWith({
+      where: { id: "hold-1" },
+      data: { status: "released" },
+    });
+  });
+
+  it("allows forced negative debit for chargeback/RTO recovery only when allowNegative is true", async () => {
+    mockPrisma.wallet.findUnique.mockResolvedValue({ id: "w-1", balancePaise: 500, heldPaise: 0 });
+    mockPrisma.ledgerEntry.findUnique.mockResolvedValue(null);
+    mockPrisma.ledgerEntry.create.mockResolvedValue({ id: "l-4", type: "debit", amountPaise: 2000 });
+
+    const res = await service.applyInTransaction(mockPrisma, "w-1", {
+      type: "debit",
+      amountPaise: 2000,
+      reason: "Razorpay dispute reversal",
+      idempotencyKey: "rzp_rev:disp_1",
+      allowNegative: true,
+    });
+
+    expect(res.balancePaise).toBe(-1500);
+    expect(mockPrisma.wallet.update).toHaveBeenCalledWith({
+      where: { id: "w-1" },
+      data: { balancePaise: -1500 },
+    });
+  });
+
+  it("enforces max debit limit normally but allows bypassMaxLimit for reversals", async () => {
+    process.env.WALLET_MAX_DEBIT_PAISE = "1000";
+    try {
+      mockPrisma.wallet.findUnique.mockResolvedValue({ id: "w-1", balancePaise: 5000, heldPaise: 0 });
+      mockPrisma.ledgerEntry.findUnique.mockResolvedValue(null);
+      mockPrisma.ledgerEntry.create.mockResolvedValue({ id: "l-5", type: "debit", amountPaise: 2500 });
+
+      await expect(
+        service.applyInTransaction(mockPrisma, "w-1", {
+          type: "debit",
+          amountPaise: 2500,
+          reason: "Normal debit",
+          idempotencyKey: "debit-over-max",
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      const res = await service.applyInTransaction(mockPrisma, "w-1", {
+        type: "debit",
+        amountPaise: 2500,
+        reason: "Razorpay reversal",
+        idempotencyKey: "rzp_rev:disp_big",
+        allowNegative: true,
+        bypassMaxLimit: true,
+      });
+      expect(res.balancePaise).toBe(2500);
+    } finally {
+      delete process.env.WALLET_MAX_DEBIT_PAISE;
+    }
   });
 });

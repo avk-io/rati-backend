@@ -1,5 +1,6 @@
 import { Controller, Get, Patch, Param, Body } from "@nestjs/common";
 import { NdrService } from "./ndr.service";
+import { UpdateNdrDto } from "./dto/update-ndr.dto";
 import { CurrentBrand } from "../auth/current-brand.decorator";
 import { requireBrandId } from "../auth/brand-context";
 
@@ -16,8 +17,8 @@ export class NdrController {
   update(
     @CurrentBrand("id") brandId: string | undefined,
     @Param("id") id: string,
-    @Body() data: Record<string, unknown>,
+    @Body() dto: UpdateNdrDto,
   ) {
-    return this.service.update(requireBrandId(brandId), id, data);
+    return this.service.update(requireBrandId(brandId), id, dto);
   }
 }

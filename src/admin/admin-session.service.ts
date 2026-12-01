@@ -56,10 +56,6 @@ function sha256(value: string): string {
 }
 
 function clientIp(request: AdminRequest): string {
-  const forwarded = request.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.length > 0) {
-    return forwarded.split(",")[0].trim();
-  }
   return request.ip || request.socket?.remoteAddress || "unknown";
 }
 
