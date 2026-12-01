@@ -1,3 +1,4 @@
+import { ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
 import {
   IsDateString,
@@ -16,6 +17,7 @@ import {
   MinLength,
   ValidateNested,
 } from "class-validator";
+import { BRAND_STATS_SORT_FIELDS, type BrandStatsSortField } from "./admin.constants";
 
 export class LoginDto {
   @IsEmail()
@@ -336,30 +338,111 @@ export class WalletListQueryDto extends CursorQueryDto {
   lowBalanceOnly?: boolean;
 }
 
-export class OrderListQueryDto extends DateRangeQueryDto {
+export class OrderExportQueryDto {
+  @ApiPropertyOptional({ description: "Search by orderId, customer name, phone, or AWB" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  search?: string;
+
+  @ApiPropertyOptional({ description: "Alias for search" })
   @IsOptional()
   @IsString()
   @MaxLength(120)
   q?: string;
 
+  @ApiPropertyOptional({ description: "Filter by order status" })
   @IsOptional()
   @IsString()
   @MaxLength(100)
   status?: string;
 
+  @ApiPropertyOptional({ description: "Filter by brand ID" })
   @IsOptional()
   @IsString()
   @MaxLength(100)
   brandId?: string;
 
+  @ApiPropertyOptional({ enum: ["prepaid", "cod"] })
   @IsOptional()
   @IsIn(["prepaid", "cod"])
   paymentMode?: "prepaid" | "cod";
 
+  @ApiPropertyOptional()
   @IsOptional()
   @IsString()
   @MaxLength(100)
   source?: string;
+
+  @ApiPropertyOptional({ description: "Inclusive start date (ISO 8601 or YYYY-MM-DD)" })
+  @IsOptional()
+  @IsDateString()
+  dateFrom?: string;
+
+  @ApiPropertyOptional({ description: "Inclusive end date (ISO 8601 or YYYY-MM-DD)" })
+  @IsOptional()
+  @IsDateString()
+  dateTo?: string;
+
+  @ApiPropertyOptional({ description: "Alias for dateFrom" })
+  @IsOptional()
+  @IsDateString()
+  from?: string;
+
+  @ApiPropertyOptional({ description: "Alias for dateTo" })
+  @IsOptional()
+  @IsDateString()
+  to?: string;
+}
+
+export class OrderListQueryDto extends OrderExportQueryDto {
+  @ApiPropertyOptional({ description: "Opaque cursor for keyset pagination" })
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  cursor?: string;
+
+  @ApiPropertyOptional({ minimum: 1, maximum: 100, default: 25 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+}
+
+export class BrandStatsQueryDto {
+  @ApiPropertyOptional({ description: "Inclusive start date (ISO 8601 or YYYY-MM-DD). Defaults to 30 days ago." })
+  @IsOptional()
+  @IsDateString()
+  from?: string;
+
+  @ApiPropertyOptional({ description: "Inclusive end date (ISO 8601 or YYYY-MM-DD). Defaults to now." })
+  @IsOptional()
+  @IsDateString()
+  to?: string;
+
+  @ApiPropertyOptional({ enum: BRAND_STATS_SORT_FIELDS, default: "shippedCount" })
+  @IsOptional()
+  @IsIn(BRAND_STATS_SORT_FIELDS)
+  sortBy?: BrandStatsSortField;
+
+  @ApiPropertyOptional({ enum: ["asc", "desc"], default: "desc" })
+  @IsOptional()
+  @IsIn(["asc", "desc"])
+  sortDir?: "asc" | "desc";
+}
+
+export class OverviewQueryDto {
+  @ApiPropertyOptional({ description: "Start date for ordersByBrand chart (defaults to 30 days ago)" })
+  @IsOptional()
+  @IsDateString()
+  from?: string;
+
+  @ApiPropertyOptional({ description: "End date for ordersByBrand chart (defaults to now)" })
+  @IsOptional()
+  @IsDateString()
+  to?: string;
 }
 
 export class AnalyticsQueryDto {
@@ -460,4 +543,70 @@ export class AuditLogQueryDto extends DateRangeQueryDto {
   @IsString()
   @MaxLength(200)
   targetId?: string;
+}
+
+export class CourierPoolTopupDto {
+  @IsInt()
+  @Min(1)
+  @Max(2_000_000_000)
+  amountPaise: number;
+
+  @IsString()
+  @Length(3, 200)
+  utrOrReference: string;
+
+  @IsString()
+  @MinLength(5)
+  @MaxLength(500)
+  reason: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(8, 200)
+  idempotencyKey?: string;
+}
+
+export class CourierPoolReconcileDto {
+  @IsOptional()
+  @IsIn(["credit", "debit"])
+  type?: "credit" | "debit";
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2_000_000_000)
+  amountPaise?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(-2_000_000_000)
+  @Max(2_000_000_000)
+  actualBalancePaise?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  reference?: string;
+
+  @IsString()
+  @MinLength(10)
+  @MaxLength(500)
+  reason: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(2_000_000_000)
+  lowBalanceThresholdPaise?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(2_000_000_000)
+  criticalStopThresholdPaise?: number;
+
+  @IsOptional()
+  @IsString()
+  @Length(8, 200)
+  idempotencyKey?: string;
 }

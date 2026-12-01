@@ -13,6 +13,7 @@ async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     // Nest's default logger is fine; sensitive values are never logged by it.
     abortOnError: false,
+    rawBody: true,
   });
 
   // One reverse proxy (nginx / Caddy / a platform load balancer) in front of the

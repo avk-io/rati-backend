@@ -44,6 +44,11 @@ const ALLOWED_BODY_FIELDS = new Set([
   "freeShippingThreshold",
   "codEnabled",
   "allowedOrigins",
+  "utrOrReference",
+  "reference",
+  "actualBalancePaise",
+  "lowBalanceThresholdPaise",
+  "criticalStopThresholdPaise",
 ]);
 
 function sanitize(value: unknown, depth = 0): unknown {

@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 
+import { isProduction } from "../config/env";
 import type { CourierAdapter, RateInput } from "./adapter";
 import { createDemoAdapter } from "./demo-adapter";
 
@@ -20,6 +21,7 @@ export class BlueDartDemoAdapter implements CourierAdapter {
   }
 
   isAvailable(): boolean {
+    if (isProduction()) return false;
     return this.delegate.isAvailable();
   }
 

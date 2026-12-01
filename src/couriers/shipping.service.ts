@@ -2,6 +2,7 @@ import {
   BadGatewayException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   GatewayTimeoutException,
   Injectable,
   Logger,
@@ -10,19 +11,23 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 
-import { walletEnforced } from "../config/env";
+import { isProduction, walletEnforced, walletHoldTtlMinutes } from "../config/env";
+import { notifyAdminAlert } from "../common/operational-alert";
 import { PrismaService } from "../prisma/prisma.service";
 import { WalletService } from "../wallet/wallet.service";
 import { WebhooksService } from "../webhooks/webhooks.service";
 import type {
   BookingRequest,
+  BookingResult,
   CourierAdapter,
+  CourierCapabilities,
   LabelBrand,
   LabelOrder,
   LabelShipment,
   RateInput,
   RateQuote,
 } from "./adapter";
+import { CourierPoolService } from "./courier-pool.service";
 import { DEMO_RATE_NOTE } from "./demo-rates";
 import { CourierRegistry } from "./registry";
 import type { BookShipmentDto, ShippingOptionsDto, ShippingRatesDto } from "./shipping.dto";
@@ -41,6 +46,7 @@ export class ShippingService {
     private readonly registry: CourierRegistry,
     private readonly webhooks: WebhooksService,
     private readonly wallets: WalletService,
+    private readonly courierPool?: CourierPoolService,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -59,7 +65,12 @@ export class ShippingService {
     };
 
     const quotes = await this.collectQuotes(input);
-    return { pickup, quotes, meta: { demo: true, note: DEMO_RATE_NOTE } };
+    const anyDemo = quotes.some((q) => q.isDemo);
+    return {
+      pickup,
+      quotes,
+      meta: anyDemo ? { demo: true, note: DEMO_RATE_NOTE } : { demo: false },
+    };
   }
 
   /** Rate calculator: brand's default pickup, optional pin override, default dims. */
@@ -78,7 +89,12 @@ export class ShippingService {
     };
 
     const quotes = await this.collectQuotes(input);
-    return { pickup, quotes, meta: { demo: true, note: DEMO_RATE_NOTE } };
+    const anyDemo = quotes.some((q) => q.isDemo);
+    return {
+      pickup,
+      quotes,
+      meta: anyDemo ? { demo: true, note: DEMO_RATE_NOTE } : { demo: false },
+    };
   }
 
   private async collectQuotes(input: RateInput): Promise<RateQuote[]> {
@@ -118,16 +134,20 @@ export class ShippingService {
   }
 
   // ---------------------------------------------------------------------------
-  // Booking
+  // Booking (4-Phase: Validate & Quote -> Atomic Hold -> Courier API -> Settle)
   // ---------------------------------------------------------------------------
 
   async book(brandId: string, orderRef: string, dto: BookShipmentDto) {
+    // Phase 1: Validate & Quote (before DB write)
     const order = await this.prisma.order.findFirst({
       where: { orderId: orderRef, brandId },
       include: { shipment: true, brand: { include: { pickupAddresses: true } } },
     });
     if (!order) throw new NotFoundException(`Order ${orderRef} not found`);
 
+    if (order.brand?.status === "suspended") {
+      throw new ForbiddenException("This brand is suspended");
+    }
     if (order.status === "Cancelled") {
       throw new BadRequestException("Cannot ship a cancelled order");
     }
@@ -144,13 +164,19 @@ export class ShippingService {
     if (!adapter.isAvailable()) {
       throw new ServiceUnavailableException(`${adapter.capabilities().name} is not configured`);
     }
+    if (isProduction() && adapter.capabilities().isDemo) {
+      throw new ServiceUnavailableException("Demo couriers are disabled in production");
+    }
 
     const pickup = this.pickDefaultPickup(order.brand?.pickupAddresses ?? []);
     if (!pickup) {
       throw new BadRequestException("Add a pickup address before booking a shipment");
     }
 
-    const attempt = await this.claimAttempt(brandId, order.id, order.orderId, dto);
+    // Circuit breaker: fail fast if universal DTDC wholesale float is below critical floor
+    if (this.courierPool) {
+      await this.courierPool.assertBookingAllowed(adapter.id);
+    }
 
     const items = parseItems(order.items);
     // Prefer the package the operator quoted in the dashboard; fall back to the
@@ -161,6 +187,59 @@ export class ShippingService {
       width: dto.widthCm ?? Math.max(1, Math.round(order.breadth)),
       height: dto.heightCm ?? Math.max(1, Math.round(order.height)),
     };
+    const paymentMode: "prepaid" | "cod" = order.paymentMode === "cod" ? "cod" : "prepaid";
+    const codAmountPaise =
+      paymentMode === "cod" ? Math.round(Number(order.codAmount ?? order.amount) * 100) : 0;
+
+    const enforceWallet = walletEnforced();
+    const quotes = await adapter.getRates({
+      pickupPincode: pickup.pincode,
+      deliveryPincode: order.pincode,
+      weightGrams,
+      dimensionsCm,
+      paymentMode,
+      codAmountPaise,
+    });
+    const matchedQuote = quotes.find((q) => q.serviceCode === dto.serviceCode);
+    const quotedAmountPaise = matchedQuote?.amountPaise ?? 0;
+
+    if (enforceWallet && (!Number.isInteger(quotedAmountPaise) || quotedAmountPaise <= 0)) {
+      throw new ServiceUnavailableException(
+        `Courier could not provide a valid rate quote for ${dto.serviceCode}`,
+      );
+    }
+
+    const attempt = await this.claimAttempt(brandId, order.id, order.orderId, dto);
+
+    // Phase 2: Atomic Wallet Hold (short transaction, released before external I/O)
+    let walletId: string | null = null;
+    if (enforceWallet) {
+      const wallet = await this.wallets.ensureWallet(brandId);
+      walletId = wallet.id;
+      const expiresAt = new Date(Date.now() + walletHoldTtlMinutes() * 60_000);
+      try {
+        await this.prisma.$transaction((tx) =>
+          this.wallets.createHoldInTransaction(tx, wallet.id, {
+            bookingAttemptId: attempt.id,
+            amountPaise: quotedAmountPaise,
+            expiresAt,
+          }),
+        );
+      } catch (error) {
+        await this.prisma.bookingAttempt
+          .update({
+            where: { id: attempt.id },
+            data: {
+              state: "failed",
+              errorCode: "insufficient_wallet",
+              errorMessage:
+                error instanceof Error ? error.message.slice(0, 500) : "Insufficient wallet balance",
+            },
+          })
+          .catch(() => undefined);
+        throw error;
+      }
+    }
 
     const request: BookingRequest = {
       orderRef: order.orderId,
@@ -183,228 +262,312 @@ export class ShippingService {
       },
       weightGrams,
       dimensionsCm,
-      paymentMode: order.paymentMode === "cod" ? "cod" : "prepaid",
-      codAmountPaise:
-        order.paymentMode === "cod" ? Math.round(Number(order.codAmount ?? order.amount) * 100) : 0,
+      paymentMode,
+      codAmountPaise,
       declaredValuePaise: Math.round(Number(order.amount) * 100),
       items,
       serviceCode: dto.serviceCode,
     };
 
-    let result;
+    // Phase 3: External Call to Courier API (outside transaction, 15s timeout)
+    let result: BookingResult;
     try {
       result = await this.withTimeout(adapter.book(request, attempt.idempotencyKey));
     } catch (error) {
       const timedOut = error instanceof BookingTimeoutError;
-      await this.prisma.bookingAttempt.update({
-        where: { id: attempt.id },
-        data: {
-          state: timedOut ? "unknown" : "failed",
-          errorCode: timedOut ? "timeout" : "provider_error",
-          errorMessage: error instanceof Error ? error.message.slice(0, 500) : "Booking failed",
-        },
-      });
-
       if (timedOut) {
-        // We do not know whether the courier accepted the parcel. Retrying
-        // blindly is how double bookings happen, so the operator is told to
-        // check the courier panel first.
+        // Case C — Timeout: keep WalletHold "active" until reconciliation verifies DTDC state.
+        await this.prisma.bookingAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            state: "unknown",
+            errorCode: "timeout",
+            errorMessage: error instanceof Error ? error.message.slice(0, 500) : "Booking timeout",
+          },
+        });
         throw new GatewayTimeoutException(
-          "The courier did not answer in time. The booking may or may not exist; check the courier panel before retrying.",
+          "The courier did not answer in time. Wallet funds are held while Rati reconciles the booking.",
         );
       }
+
+      // Case B — Explicit courier failure: release hold and restore spendable balance immediately.
+      await this.prisma.$transaction(async (tx) => {
+        if (enforceWallet) {
+          await this.wallets.releaseHoldInTransaction(tx, attempt.id);
+        }
+        await tx.bookingAttempt.update({
+          where: { id: attempt.id },
+          data: {
+            state: "failed",
+            errorCode: "provider_error",
+            errorMessage: error instanceof Error ? error.message.slice(0, 500) : "Booking failed",
+          },
+        });
+      });
+
       throw new BadGatewayException(
         error instanceof Error ? error.message : "The courier rejected the booking",
       );
     }
 
+    // Phase 4: Case A — Courier Succeeded: capture hold, debit wallet & courier pool, save shipment
     const capabilities = adapter.capabilities();
-    const pickupDate = new Date().toISOString().slice(0, 10);
-    const enforceWallet = walletEnforced();
-    const freightPaise = result.chargedAmountPaise ?? 0;
-
-    let walletId: string | null = null;
-    if (enforceWallet) {
-      if (!Number.isInteger(freightPaise) || freightPaise <= 0) {
-        await this.abortBookedShipment(
-          adapter,
-          result.providerShipmentId,
-          result.awb,
-          attempt.id,
-          "freight_missing",
-          "The courier did not return a freight amount.",
-        );
-        throw new ServiceUnavailableException(
-          "The courier did not return a freight amount. The shipment was not recorded; check the courier panel before retrying.",
-        );
-      }
-
-      const wallet = await this.wallets.ensureWallet(brandId);
-      walletId = wallet.id;
-      if (wallet.balancePaise < freightPaise) {
-        await this.abortBookedShipment(
-          adapter,
-          result.providerShipmentId,
-          result.awb,
-          attempt.id,
-          "insufficient_wallet",
-          `Insufficient wallet balance. Required ${freightPaise} paise, available ${wallet.balancePaise} paise.`,
-        );
-        throw new BadRequestException({
-          code: "INSUFFICIENT_WALLET_BALANCE",
-          message: `Insufficient wallet balance. Required ${freightPaise} paise, available ${wallet.balancePaise} paise.`,
-        });
-      }
-    }
-
     try {
-      const shipment = await this.prisma.$transaction(async (tx) => {
-        if (enforceWallet && walletId) {
-          await this.wallets.applyInTransaction(tx, walletId, {
-            type: "debit",
-            amountPaise: freightPaise,
-            reason: `Shipping ${order.orderId}`,
-            reference: result.awb,
-            idempotencyKey: `ship:${attempt.idempotencyKey}`,
-          });
-        }
-
-        const created = await tx.shipment.create({
-          data: {
-            awb: result.awb,
-            orderId: order.id,
-            courier: capabilities.name,
-            provider: adapter.id,
-            service:
-              capabilities.services.find((service) => service.code === dto.serviceCode)?.mode ??
-              "Surface",
-            serviceCode: dto.serviceCode,
-            providerShipmentId: result.providerShipmentId,
-            pickupDate,
-            expectedDelivery: result.expectedDelivery ?? "",
-            status: "Pickup Scheduled",
-            scans: [
-              {
-                status: "Shipment Booked",
-                location: `${capabilities.name} — awaiting pickup scan`,
-                time: new Date().toISOString(),
-              },
-            ],
-            quotedAmountPaise: result.chargedAmountPaise ?? null,
-            rtoAmountPaise: result.rtoAmountPaise ?? null,
-            chargeableWeightGrams: result.chargeableWeightGrams ?? null,
-            isDemo: capabilities.isDemo,
-          },
-        });
-
-        await tx.order.update({
-          where: { id: order.id },
-          data: {
-            status: "Pickup Scheduled",
-            courier: capabilities.name,
-            awb: result.awb,
-            pickupDate,
-            expectedDelivery: result.expectedDelivery ?? "",
-            weight: weightGrams / 1000,
-            length: dimensionsCm.length,
-            breadth: dimensionsCm.width,
-            height: dimensionsCm.height,
-          },
-        });
-
-        await tx.bookingAttempt.update({
-          where: { id: attempt.id },
-          data: { state: "booked", awb: result.awb },
-        });
-
-        return created;
+      const { shipment, idempotent } = await this.settleBookedAttempt({
+        order,
+        brandId,
+        attempt,
+        adapterId: adapter.id,
+        capabilities,
+        serviceCode: dto.serviceCode,
+        weightGrams,
+        dimensionsCm,
+        result,
+        matchedQuote,
+        enforceWallet,
+        walletId,
       });
 
-      await this.notifyShipped(brandId, order.orderId, shipment);
-      return { shipment: toShipmentDto(shipment, order.orderId), idempotent: false };
+      if (!idempotent) {
+        await this.notifyShipped(brandId, order.orderId, shipment);
+      }
+      return { shipment: toShipmentDto(shipment, order.orderId), idempotent };
     } catch (error) {
-      if (
-        enforceWallet &&
-        error instanceof BadRequestException &&
-        error.message.includes("Insufficient wallet balance")
-      ) {
-        await this.abortBookedShipment(
-          adapter,
-          result.providerShipmentId,
-          result.awb,
-          attempt.id,
-          "insufficient_wallet",
-          error.message,
-        );
+      if (error instanceof ConflictException) {
+        await this.prisma.$transaction(async (tx) => {
+          if (enforceWallet) {
+            await this.wallets.releaseHoldInTransaction(tx, attempt.id);
+          }
+          await tx.bookingAttempt.update({
+            where: { id: attempt.id },
+            data: {
+              state: "failed",
+              awb: result.awb,
+              errorCode: "cancelled_in_flight",
+              errorMessage: error.message.slice(0, 500),
+            },
+          });
+        });
+
+        const cancelled = await adapter
+          .cancel(result.providerShipmentId)
+          .catch(() => ({ cancelled: false, reason: "Cancel call failed" }));
+        if (!cancelled.cancelled) {
+          await notifyAdminAlert(
+            this.logger,
+            "ORPHAN_AWB_CANCELLED_ORDER",
+            {
+              brandId,
+              orderId: order.orderId,
+              provider: adapter.id,
+              awb: result.awb,
+              reason: cancelled.reason ?? "Courier cancel failed after order cancellation",
+            },
+            "critical",
+          );
+        }
         throw error;
       }
 
       if (isUniqueViolation(error)) {
         const existing = await this.prisma.shipment.findUnique({ where: { orderId: order.id } });
         if (existing) {
-          await this.prisma.bookingAttempt.update({
-            where: { id: attempt.id },
-            data: {
-              state: "booked",
-              awb: existing.awb,
-              errorCode: "concurrent",
-              errorMessage: "Another request completed this booking first",
-            },
+          await this.prisma.$transaction(async (tx) => {
+            if (enforceWallet) {
+              await this.wallets.releaseHoldInTransaction(tx, attempt.id);
+            }
+            await tx.bookingAttempt.update({
+              where: { id: attempt.id },
+              data: {
+                state: "booked",
+                awb: existing.awb,
+                errorCode: "concurrent",
+                errorMessage: "Another request completed this booking first",
+              },
+            });
           });
           return { shipment: toShipmentDto(existing, order.orderId), idempotent: true };
         }
       }
 
-      await this.prisma.bookingAttempt.update({
-        where: { id: attempt.id },
-        data: {
-          state: "failed",
-          errorCode: "persist_failed",
-          errorMessage: error instanceof Error ? error.message.slice(0, 500) : "Could not save shipment",
-        },
-      });
+      await this.prisma.bookingAttempt
+        .update({
+          where: { id: attempt.id },
+          data: {
+            state: "unknown",
+            awb: result.awb,
+            errorCode: "persist_failed",
+            errorMessage:
+              error instanceof Error ? error.message.slice(0, 500) : "Could not save shipment",
+          },
+        })
+        .catch(() => undefined);
       throw error;
     }
   }
 
   /**
-   * Best-effort compensation when a courier booking succeeded but Rati could
-   * not record it (for example, the wallet debit failed). If cancellation also
-   * fails the attempt is marked `unknown` so a human reconciles it instead of
-   * a retry creating a second parcel.
+   * Shared Case A settlement used by both `book()` and timeout reconciliation.
+   * Atomically captures the hold, debits brand wallet + courier pool, and persists Shipment.
    */
-  private async abortBookedShipment(
-    adapter: CourierAdapter,
-    providerShipmentId: string | undefined,
-    awb: string,
-    attemptId: string,
-    errorCode: string,
-    errorMessage: string,
-  ): Promise<void> {
-    let cancelled = false;
-    if (providerShipmentId) {
-      try {
-        const result = await adapter.cancel(providerShipmentId);
-        cancelled = result.cancelled;
-      } catch {
-        cancelled = false;
+  async settleBookedAttempt(params: {
+    order: { id: string; orderId: string };
+    brandId: string;
+    attempt: { id: string; idempotencyKey: string };
+    adapterId: string;
+    capabilities: CourierCapabilities;
+    serviceCode: string;
+    weightGrams: number;
+    dimensionsCm: { length: number; width: number; height: number };
+    result: BookingResult;
+    matchedQuote?: RateQuote;
+    enforceWallet: boolean;
+    walletId: string | null;
+  }) {
+    const {
+      order,
+      brandId,
+      attempt,
+      adapterId,
+      capabilities,
+      serviceCode,
+      weightGrams,
+      dimensionsCm,
+      result,
+      matchedQuote,
+      enforceWallet,
+    } = params;
+
+    const pickupDate = new Date().toISOString().slice(0, 10);
+    const resolvedBrandCharge =
+      result.chargedAmountPaise ?? matchedQuote?.amountPaise ?? null;
+    const resolvedWholesale =
+      result.wholesaleCostPaise ?? matchedQuote?.wholesaleAmountPaise ?? null;
+    const resolvedRto =
+      result.rtoAmountPaise ?? matchedQuote?.rtoAmountPaise ?? null;
+    const resolvedChargeableWeight =
+      result.chargeableWeightGrams ?? matchedQuote?.chargeableWeightGrams ?? null;
+    const expectedDelivery =
+      result.expectedDelivery ?? matchedQuote?.etaDate ?? "";
+
+    const resolvedWalletId =
+      params.walletId ?? (enforceWallet ? (await this.wallets.ensureWallet(brandId)).id : null);
+
+    let deficitBalancePaise: number | null = null;
+
+    const shipment = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${order.id} FOR UPDATE`;
+      const lockedOrder = await tx.order.findUnique({
+        where: { id: order.id },
+        select: { status: true },
+      });
+      if (lockedOrder?.status === "Cancelled") {
+        throw new ConflictException("Order was cancelled while booking was in progress");
       }
+
+      let capturedHoldAmount = 0;
+      if (enforceWallet && resolvedWalletId) {
+        const captured = await this.wallets.captureHoldInTransaction(tx, attempt.id);
+        capturedHoldAmount = captured?.hold?.amountPaise ?? 0;
+
+        const debitAmount = resolvedBrandCharge ?? capturedHoldAmount;
+        if (debitAmount > 0) {
+          const debit = await this.wallets.applyInTransaction(tx, resolvedWalletId, {
+            type: "debit",
+            amountPaise: debitAmount,
+            reason: `Shipping ${order.orderId}`,
+            reference: result.awb,
+            idempotencyKey: `ship:${attempt.idempotencyKey}`,
+            // The courier already issued a live AWB; never fail shipment persistence
+            // if a concurrent chargeback/RTO reduced balance after hold creation.
+            allowNegative: true,
+            bypassMaxLimit: true,
+          });
+          if (debit.balancePaise < 0) {
+            deficitBalancePaise = debit.balancePaise;
+          }
+        }
+      }
+
+      const created = await tx.shipment.create({
+        data: {
+          awb: result.awb,
+          orderId: order.id,
+          courier: capabilities.name,
+          provider: adapterId,
+          service:
+            capabilities.services.find((service) => service.code === serviceCode)?.mode ??
+            "Surface",
+          serviceCode,
+          providerShipmentId: result.providerShipmentId,
+          pickupDate,
+          expectedDelivery,
+          status: "Pickup Scheduled",
+          scans: [
+            {
+              status: "Shipment Booked",
+              location: `${capabilities.name} — awaiting pickup scan`,
+              time: new Date().toISOString(),
+            },
+          ],
+          quotedAmountPaise: resolvedBrandCharge,
+          wholesaleCostPaise: resolvedWholesale,
+          rtoAmountPaise: resolvedRto,
+          chargeableWeightGrams: resolvedChargeableWeight,
+          isDemo: capabilities.isDemo,
+        },
+      });
+
+      if (this.courierPool && !capabilities.isDemo && resolvedWholesale && resolvedWholesale > 0) {
+        await this.courierPool.applyInTransaction(tx, adapterId, {
+          type: "shipment_cost",
+          amountPaise: resolvedWholesale,
+          brandChargedPaise: resolvedBrandCharge,
+          shipmentId: created.id,
+          reference: result.awb,
+          reason: `Shipping ${order.orderId} (${result.awb})`,
+          idempotencyKey: `${adapterId}:ship:${attempt.idempotencyKey}`,
+        });
+      }
+
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          status: "Pickup Scheduled",
+          courier: capabilities.name,
+          awb: result.awb,
+          pickupDate,
+          expectedDelivery,
+          weight: weightGrams / 1000,
+          length: dimensionsCm.length,
+          breadth: dimensionsCm.width,
+          height: dimensionsCm.height,
+        },
+      });
+
+      await tx.bookingAttempt.update({
+        where: { id: attempt.id },
+        data: { state: "booked", awb: result.awb, errorCode: null, errorMessage: null },
+      });
+
+      return created;
+    });
+
+    if (deficitBalancePaise !== null) {
+      await notifyAdminAlert(
+        this.logger,
+        "BOOKING_WALLET_DEFICIT",
+        {
+          brandId,
+          orderId: order.orderId,
+          awb: result.awb,
+          resultingBalancePaise: deficitBalancePaise,
+        },
+        "critical",
+      );
     }
 
-    await this.prisma.bookingAttempt
-      .update({
-        where: { id: attemptId },
-        data: {
-          state: cancelled ? "failed" : "unknown",
-          awb,
-          errorCode,
-          errorMessage: `${errorMessage}${cancelled ? " Booking cancelled." : " Cancellation was not confirmed; check the courier panel."}`.slice(
-            0,
-            500,
-          ),
-        },
-      })
-      .catch(() => undefined);
+    return { shipment, idempotent: false };
   }
 
   /**
@@ -412,7 +575,8 @@ export class ShippingService {
    *
    * - same key, already booked  → replay the shipment
    * - same key, still pending   → a duplicate click, refuse to call the courier
-   * - same key, state unknown   → refuse; a human must reconcile first
+   * - same key, state unknown   → refuse; reconciliation/admin must settle first
+   * - different key, active/unknown/booked on same order → refuse duplicate booking
    * - same key, failed          → allowed to retry
    */
   private async claimAttempt(
@@ -421,6 +585,22 @@ export class ShippingService {
     orderRef: string,
     dto: BookShipmentDto,
   ) {
+    const activeForOrder = await this.prisma.bookingAttempt.findFirst?.({
+      where: {
+        orderId,
+        state: { in: ["pending", "booked", "unknown"] },
+        idempotencyKey: { not: dto.idempotencyKey },
+      },
+    });
+    if (activeForOrder) {
+      if (activeForOrder.state === "unknown") {
+        throw new ConflictException(
+          "A previous booking attempt has an unknown outcome. Reconcile before retrying.",
+        );
+      }
+      throw new ConflictException("A booking for this order is already in progress or completed");
+    }
+
     const existing = await this.prisma.bookingAttempt.findUnique({
       where: { idempotencyKey: dto.idempotencyKey },
     });
@@ -440,16 +620,23 @@ export class ShippingService {
           "The previous attempt has an unknown outcome. Check the courier panel before retrying.",
         );
       }
-      return this.prisma.bookingAttempt.update({
-        where: { id: existing.id },
-        data: {
-          state: "pending",
-          errorCode: null,
-          errorMessage: null,
-          provider: dto.provider,
-          serviceCode: dto.serviceCode,
-        },
-      });
+      try {
+        return await this.prisma.bookingAttempt.update({
+          where: { id: existing.id },
+          data: {
+            state: "pending",
+            errorCode: null,
+            errorMessage: null,
+            provider: dto.provider,
+            serviceCode: dto.serviceCode,
+          },
+        });
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw new ConflictException("A booking for this order is already in progress");
+        }
+        throw error;
+      }
     }
 
     try {
@@ -607,7 +794,7 @@ export class ShippingService {
     try {
       const brand = await this.prisma.brand.findUnique({ where: { id: brandId } });
       if (!brand?.webhookUrl) return;
-      await this.webhooks.deliverAsync(
+      this.webhooks.deliverAsync(
         { brandId: brand.id, url: brand.webhookUrl, secret: brand.webhookSecret },
         "order.shipped",
         {

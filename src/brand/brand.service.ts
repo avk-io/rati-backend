@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
-import { assertHttpsUrl } from "../common/url-safety";
+import { assertHttpsUrl, assertPublicWebhookUrl } from "../common/url-safety";
 import * as crypto from "crypto";
 
 function hashApiKey(key: string) {
@@ -494,7 +494,7 @@ export class BrandService {
     if (data.returnUrl !== undefined) {
       const value = String(data.returnUrl || "").trim();
       if (value) {
-        assertHttpUrl(value, "returnUrl");
+        assertHttpsUrl(value, "returnUrl");
         patch.returnUrl = value.slice(0, 2048);
       } else {
         patch.returnUrl = null;
@@ -504,7 +504,7 @@ export class BrandService {
     if (data.webhookUrl !== undefined) {
       const value = String(data.webhookUrl || "").trim();
       if (value) {
-        assertHttpUrl(value, "webhookUrl");
+        await assertPublicWebhookUrl(value, "webhookUrl");
         patch.webhookUrl = value.slice(0, 2048);
         // A webhook URL is only useful if we can sign what we send to it.
         if (!brand.webhookSecret) {

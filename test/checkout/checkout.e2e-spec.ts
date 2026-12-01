@@ -1,8 +1,8 @@
 import { Test, TestingModule } from "@nestjs/testing";
 import { INestApplication, ValidationPipe } from "@nestjs/common";
 import request from "supertest";
-import { AppModule } from "../src/app.module";
-import { PrismaService } from "../src/prisma/prisma.service";
+import { AppModule } from "../../src/app.module";
+import { PrismaService } from "../../src/prisma/prisma.service";
 import * as crypto from "crypto";
 
 const API_KEY_A = `rati_test_sk_a_${crypto.randomBytes(8).toString("hex")}`;

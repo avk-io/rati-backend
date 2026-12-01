@@ -6,6 +6,7 @@ import {
   Req,
   Res,
 } from "@nestjs/common";
+import { Throttle } from "@nestjs/throttler";
 import type { Response } from "express";
 import { adminUiOrigin } from "../config/env";
 import { ADMIN_COOKIE_NAME, ADMIN_COOKIE_PATH, ADMIN_SESSION_ABSOLUTE_MS } from "./admin.constants";
@@ -31,6 +32,7 @@ export class AdminAuthController {
   @Post("login")
   @HttpCode(200)
   @AdminPublic()
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @AuditAction("admin.login")
   async login(
     @Body() dto: LoginDto,

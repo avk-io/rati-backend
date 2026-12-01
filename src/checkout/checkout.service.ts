@@ -6,13 +6,16 @@ import {
   ConflictException,
   BadGatewayException,
   ForbiddenException,
+  ServiceUnavailableException,
+  Optional,
   Logger,
 } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { Msg91Service } from "../msg91/msg91.service";
 import { BlueDartService } from "../blue-dart/blue-dart.service";
+import { CourierRegistry } from "../couriers/registry";
 import { WebhooksService } from "../webhooks/webhooks.service";
-import { envInt } from "../config/env";
+import { envInt, isProduction } from "../config/env";
 import * as crypto from "crypto";
 
 export interface CartItemInput {
@@ -96,6 +99,7 @@ export class CheckoutService {
     private msg91: Msg91Service,
     private blueDartService: BlueDartService,
     private webhooksService: WebhooksService,
+    @Optional() private courierRegistry?: CourierRegistry,
   ) {}
 
   private get sessionTtlMinutes() {
@@ -452,6 +456,7 @@ export class CheckoutService {
 
   async getRates(pincode: string, weight = 0.5, sessionId?: string) {
     let origin = process.env.DEFAULT_PICKUP_PINCODE || "411037";
+    let weightKg = weight;
     if (sessionId) {
       const session = await this.prisma.checkoutSession.findUnique({
         where: { id: sessionId },
@@ -460,8 +465,49 @@ export class CheckoutService {
       const pickup =
         session?.brand.pickupAddresses.find((p) => p.isDefault) || session?.brand.pickupAddresses[0];
       if (pickup?.pincode) origin = pickup.pincode;
+      if (session?.weight && session.weight > 0) weightKg = session.weight;
     }
-    return this.blueDartService.getRates(origin, pincode, weight, "cod");
+
+    const adapters = (this.courierRegistry?.available() ?? []).filter(
+      (adapter) => !isProduction() || !adapter.capabilities().isDemo,
+    );
+    if (adapters.length > 0) {
+      const weightGrams = Math.max(1, Math.round(weightKg * 1000));
+      const settled = await Promise.allSettled(
+        adapters.map((adapter) =>
+          adapter.getRates({
+            pickupPincode: origin,
+            deliveryPincode: pincode,
+            weightGrams,
+            dimensionsCm: { length: 10, width: 10, height: 10 },
+            paymentMode: "cod",
+          }),
+        ),
+      );
+      const quotes = settled.flatMap((res) => (res.status === "fulfilled" ? res.value : []));
+      if (quotes.length > 0) {
+        const sorted = [...quotes].sort((a, b) => a.amountPaise - b.amountPaise);
+        const cheapestSurface = sorted.find((q) => q.service === "Surface");
+        return sorted.map((q) => ({
+          courier: q.courier,
+          service: q.service,
+          price: Math.round(q.amountPaise / 100),
+          deliveryDays: q.deliveryDays,
+          rtoCharge: Math.round(q.rtoAmountPaise / 100),
+          chargeableWeight: q.chargeableWeightGrams / 1000,
+          codFee: 0,
+          recommended: cheapestSurface
+            ? q.provider === cheapestSurface.provider && q.serviceCode === cheapestSurface.serviceCode
+            : false,
+          estimate: q.isDemo,
+        }));
+      }
+    }
+
+    if (isProduction()) {
+      throw new ServiceUnavailableException("Shipping rates are temporarily unavailable");
+    }
+    return this.blueDartService.getRates(origin, pincode, weightKg, "cod");
   }
 
   // ---------------------------------------------------------------------------

@@ -5,10 +5,10 @@ import * as crypto from "crypto";
 import * as http from "http";
 import type { AddressInfo } from "net";
 import request from "supertest";
-import { AppModule } from "../src/app.module";
-import { AdminSessionService } from "../src/admin/admin-session.service";
-import { AllExceptionsFilter } from "../src/common/all-exceptions.filter";
-import { PrismaService } from "../src/prisma/prisma.service";
+import { AppModule } from "../../src/app.module";
+import { AdminSessionService } from "../../src/admin/admin-session.service";
+import { AllExceptionsFilter } from "../../src/common/all-exceptions.filter";
+import { PrismaService } from "../../src/prisma/prisma.service";
 
 const PASSWORD = "AdminPassw0rd!123";
 const RUN = Date.now();

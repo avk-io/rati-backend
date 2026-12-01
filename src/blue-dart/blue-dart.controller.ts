@@ -1,4 +1,5 @@
-import { Controller, Get, Query } from "@nestjs/common";
+import { Controller, Get, Query, ServiceUnavailableException } from "@nestjs/common";
+import { isProduction } from "../config/env";
 import { BlueDartService } from "./blue-dart.service";
 
 @Controller("blue-dart")
@@ -12,6 +13,9 @@ export class BlueDartController {
     @Query("weight") weight: string,
     @Query("paymentMode") paymentMode: string,
   ) {
+    if (isProduction()) {
+      throw new ServiceUnavailableException("Estimate rate endpoint is disabled in production");
+    }
     return this.service.getRates(
       origin || process.env.DEFAULT_PICKUP_PINCODE || "411037",
       destination || "",

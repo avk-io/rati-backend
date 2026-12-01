@@ -16,4 +16,38 @@ export const ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 export const ADMIN_PASSWORD_MIN_LENGTH = 12;
 export const ADMIN_PASSWORD_MAX_LENGTH = 128;
 
+export const ADMIN_DEFAULT_STATS_RANGE_DAYS = 30;
+export const ADMIN_MAX_STATS_RANGE_DAYS = 90;
+export const ADMIN_ORDERS_EXPORT_ROW_CAP = 10_000;
+
+export const ORDER_STATUSES = [
+  "New",
+  "Ready to Ship",
+  "Pickup Scheduled",
+  "In Transit",
+  "Out for Delivery",
+  "Delivered",
+  "NDR",
+  "RTO",
+  "Cancelled",
+] as const;
+
+export const SHIPPED_ORDER_STATUSES = [
+  "Pickup Scheduled",
+  "In Transit",
+  "Out for Delivery",
+  "Delivered",
+  "NDR",
+  "RTO",
+] as const;
+
+export const BRAND_STATS_SORT_FIELDS = [
+  "shippedCount",
+  "totalOrders",
+  "codAmountPaise",
+  "lastOrderAt",
+  "name",
+] as const;
+
+export type BrandStatsSortField = (typeof BRAND_STATS_SORT_FIELDS)[number];
 export type AdminRole = "admin" | "finance";

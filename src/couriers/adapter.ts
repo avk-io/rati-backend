@@ -36,6 +36,7 @@ export interface RateQuote {
   serviceCode: string;
   service: ServiceMode;
   amountPaise: number;
+  wholesaleAmountPaise?: number;
   rtoAmountPaise: number;
   deliveryDays: number;
   /** YYYY-MM-DD */
@@ -80,6 +81,7 @@ export interface BookingResult {
   bookedAt: Date;
   /** Quote fields the courier confirmed at booking time, where available. */
   chargedAmountPaise?: number;
+  wholesaleCostPaise?: number;
   rtoAmountPaise?: number;
   expectedDelivery?: string;
   chargeableWeightGrams?: number;
@@ -150,6 +152,19 @@ export interface CourierAdapter {
   label(shipment: LabelShipment, order: LabelOrder, brand: LabelBrand): string;
 
   track(providerShipmentId: string): Promise<TrackingScan[]>;
+
+  /**
+   * Optional lookup by order reference / idempotency handle to reconcile timed-out
+   * bookings (`BookingAttempt.state === "unknown"`).
+   */
+  lookupBooking?(
+    orderRef: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { found: true; booking: BookingResult }
+    | { found: false }
+    | { found: "unknown" }
+  >;
 
   /** Only called before pickup. Must throw when the courier refuses. */
   cancel(providerShipmentId: string): Promise<{ cancelled: boolean; reason?: string }>;
